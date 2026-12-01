@@ -17,7 +17,12 @@ const STATIC_PATHS = [
   '/guides/rear-marking-plates-vsb12',
   '/guides/truck-trailer-door-hardware',
   '/guides/frp-honeycomb-vs-plywood-vs-xps-panels',
-  '/guides/choosing-a-tail-lift'
+  '/guides/choosing-a-tail-lift',
+  '/guides/adr-84-side-guards-lateral-protection',
+  '/guides/cargo-track-e-track-f-track-q-track-guide',
+  '/guides/tipper-tailgate-hinges-grain-locks-guide',
+  '/guides/curtainsider-tautliner-gates-tensioners-guide',
+  '/guides/truck-toolboxes-latches-wheel-nut-accessories'
 ];
 
 const escapeXml = (value) =>
