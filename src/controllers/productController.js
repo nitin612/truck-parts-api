@@ -99,7 +99,7 @@ const toPublic = (normalized, source) => {
 
 const CARD_FIELDS = 'sku name slug category categorySlug sub brandName fit oem oemPartNumber alternatePartNumbers stockStatus lead badge badges ' +
   'pricing.sellingPrice pricing.mrp pricing.isPOA images inventory.stock rating reviewCount ' +
-  'isFeatured isBestSeller isBuyable status shortDescription';
+  'isFeatured isBestSeller isBuyable status shortDescription seo';
 
 const toCard = (p) => {
   const n = toPublic(normalizeProduct(p), p);

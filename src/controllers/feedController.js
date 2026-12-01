@@ -45,7 +45,7 @@ const getGoogleMerchantFeed = async (request, reply) => {
         `      <g:id>${escapeXml(p.sku)}</g:id>`,
         `      <g:title>${escapeXml(String(p.name).slice(0, 150))}</g:title>`,
         `      <g:description>${escapeXml(description)}</g:description>`,
-        `      <g:link>${escapeXml(`${SITE_URL}/product/${encodeURIComponent(p.sku)}`)}</g:link>`,
+        `      <g:link>${escapeXml(`${SITE_URL}/product/${encodeURIComponent(p.slug || p.sku)}`)}</g:link>`,
         firstImage ? `      <g:image_link>${escapeXml(absolute(firstImage))}</g:image_link>` : null,
         `      <g:availability>${availabilityOf(p.stockStatus)}</g:availability>`,
         `      <g:price>${Number(p.pricing.sellingPrice).toFixed(2)} AUD</g:price>`,
