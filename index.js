@@ -88,9 +88,18 @@ fastify.addContentTypeParser('application/json', { parseAs: 'string' }, (req, bo
 // 2. Register Security & Rate Limit Headers
 fastify.register(require('@fastify/helmet'), { global: true });
 
+// Vercel runs several instances, each with its own memory, so in-memory limits only count the requests one
+// instance happens to see. With REDIS_URL set (e.g. an Upstash rediss:// URL) every instance shares one count.
+// If Redis is unreachable the limiter lets requests through (skipOnError) rather than taking the API down.
+const rateLimitRedis = process.env.REDIS_URL
+  ? new (require('ioredis'))(process.env.REDIS_URL, { connectTimeout: 1000, maxRetriesPerRequest: 1, enableOfflineQueue: false, lazyConnect: false })
+  : null;
+if (rateLimitRedis) rateLimitRedis.on('error', (err) => fastify.log.warn({ err: err.message }, 'Rate limit Redis error'));
+
 fastify.register(require('@fastify/rate-limit'), {
   max: isDev ? 5000 : 150,
-  timeWindow: '1 minute'
+  timeWindow: '1 minute',
+  ...(rateLimitRedis && { redis: rateLimitRedis, nameSpace: 'aurex-rl:', skipOnError: true }),
 });
 
 // 3. Register Swagger API Documentation (Disabled in production per OWASP 10.3)
