@@ -13,7 +13,7 @@ const STATIC_PATHS = [
   '/contact',
   '/policies',
   '/track',
-  '/guides',
+  '/blogs',
   '/guides/rear-marking-plates-vsb12',
   '/guides/truck-trailer-door-hardware',
   '/guides/frp-honeycomb-vs-plywood-vs-xps-panels',
@@ -63,7 +63,7 @@ const getSitemap = async (request, reply) => {
     ...categories
       .filter((c) => c.slug)
       .map((c) => urlEntry(`/shop/${encodeURIComponent(c.slug)}`, latest(c.updatedAt, categoryUpdated[c.slug]))),
-    ...blogs.filter((b) => b.slug).map((b) => urlEntry(`/news/${encodeURIComponent(b.slug)}`, b.updatedAt)),
+    ...blogs.filter((b) => b.slug).map((b) => urlEntry(`/blogs/${encodeURIComponent(b.slug)}`, b.updatedAt)),
     ...products.filter((p) => p.sku).map((p) => {
       const rawImg = (Array.isArray(p.images) && p.images[0]) || p.imageUrl || `/images/products/${p.sku}.jpg`;
       const imgPath = typeof rawImg === 'string' ? rawImg : rawImg?.url || `/images/products/${p.sku}.jpg`;
