@@ -79,6 +79,12 @@ const adminCreateBlog = async (request, reply) => {
   if (typeof data.body === 'string') {
     try { data.body = JSON.parse(data.body); } catch (e) {}
   }
+  if (typeof data.seo === 'string') {
+    try { data.seo = JSON.parse(data.seo); } catch (e) {}
+  }
+  if (typeof data.sources === 'string') {
+    try { data.sources = JSON.parse(data.sources); } catch (e) {}
+  }
   if (typeof data.isPublished === 'string') {
     data.isPublished = data.isPublished === 'true';
   }
@@ -126,6 +132,12 @@ const adminUpdateBlog = async (request, reply) => {
   }
   if (typeof data.body === 'string') {
     try { data.body = JSON.parse(data.body); } catch (e) {}
+  }
+  if (typeof data.seo === 'string') {
+    try { data.seo = JSON.parse(data.seo); } catch (e) {}
+  }
+  if (typeof data.sources === 'string') {
+    try { data.sources = JSON.parse(data.sources); } catch (e) {}
   }
   if (typeof data.isPublished === 'string') {
     data.isPublished = data.isPublished === 'true';

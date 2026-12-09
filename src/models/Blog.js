@@ -32,7 +32,16 @@ const blogSchema = new mongoose.Schema({
   readTimeMinutes: { type: Number, default: 5 },
   isPublished: { type: Boolean, default: true },
   viewsCount: { type: Number, default: 0 },
-  publishedAt: { type: Date, default: Date.now }
+  publishedAt: { type: Date, default: Date.now },
+  sources: [{
+    label: String,
+    url: String
+  }],
+  seo: {
+    metaTitle: { type: String, default: '' },
+    metaDescription: { type: String, default: '' },
+    keywords: { type: String, default: '' }
+  }
 }, {
   timestamps: true,
   toJSON: { virtuals: true },

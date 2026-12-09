@@ -13,16 +13,19 @@ const STATIC_PATHS = [
   '/contact',
   '/policies',
   '/track',
-  '/blogs',
-  '/guides/rear-marking-plates-vsb12',
-  '/guides/truck-trailer-door-hardware',
-  '/guides/frp-honeycomb-vs-plywood-vs-xps-panels',
-  '/guides/choosing-a-tail-lift',
-  '/guides/adr-84-side-guards-lateral-protection',
-  '/guides/cargo-track-e-track-f-track-q-track-guide',
-  '/guides/tipper-tailgate-hinges-grain-locks-guide',
-  '/guides/curtainsider-tautliner-gates-tensioners-guide',
-  '/guides/truck-toolboxes-latches-wheel-nut-accessories'
+  '/blogs'
+];
+
+const FALLBACK_GUIDE_SLUGS = [
+  'rear-marking-plates-vsb12',
+  'truck-trailer-door-hardware',
+  'frp-honeycomb-vs-plywood-vs-xps-panels',
+  'choosing-a-tail-lift',
+  'adr-84-side-guards-lateral-protection',
+  'cargo-track-e-track-f-track-q-track-guide',
+  'tipper-tailgate-hinges-grain-locks-guide',
+  'curtainsider-tautliner-gates-tensioners-guide',
+  'truck-toolboxes-latches-wheel-nut-accessories'
 ];
 
 const escapeXml = (value) =>
@@ -45,11 +48,15 @@ const urlEntry = (path, lastmod) =>
  * so deleted or renumbered SKUs drop out on their own.
  */
 const getSitemap = async (request, reply) => {
-  const [products, categories, blogs] = await Promise.all([
+  const [products, categories, allBlogs] = await Promise.all([
     Product.find({ status: 'PUBLISHED' }).select('sku slug name images imageUrl categorySlug updatedAt').sort({ sku: 1 }).lean(),
     Category.find({ isActive: true }).select('slug updatedAt').sort({ sortOrder: 1 }).lean(),
-    Blog.find({ isPublished: true }).select('slug updatedAt').sort({ updatedAt: -1 }).lean()
+    Blog.find({}).select('slug type isPublished updatedAt').sort({ updatedAt: -1 }).lean()
   ]);
+
+  const dbSlugs = new Set(allBlogs.map((b) => b.slug).filter(Boolean));
+  const publishedBlogs = allBlogs.filter((b) => b.isPublished && b.slug);
+  const fallbackGuides = FALLBACK_GUIDE_SLUGS.filter((slug) => !dbSlugs.has(slug));
 
   // A category page changes whenever one of its parts does.
   const categoryUpdated = {};
@@ -63,7 +70,10 @@ const getSitemap = async (request, reply) => {
     ...categories
       .filter((c) => c.slug)
       .map((c) => urlEntry(`/shop/${encodeURIComponent(c.slug)}`, latest(c.updatedAt, categoryUpdated[c.slug]))),
-    ...blogs.filter((b) => b.slug).map((b) => urlEntry(`/blogs/${encodeURIComponent(b.slug)}`, b.updatedAt)),
+    ...fallbackGuides.map((slug) => urlEntry(`/guides/${encodeURIComponent(slug)}`, null)),
+    ...publishedBlogs.map((b) =>
+      urlEntry(`${b.type === 'GUIDE' ? '/guides/' : '/blogs/'}${encodeURIComponent(b.slug)}`, b.updatedAt)
+    ),
     ...products.filter((p) => p.sku).map((p) => {
       const rawImg = (Array.isArray(p.images) && p.images[0]) || p.imageUrl || `/images/products/${p.sku}.jpg`;
       const imgPath = typeof rawImg === 'string' ? rawImg : rawImg?.url || `/images/products/${p.sku}.jpg`;
