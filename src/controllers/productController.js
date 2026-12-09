@@ -242,7 +242,6 @@ const getProducts = async (request, reply, { staffView = false } = {}) => {
 
   const parsedLimit = Math.min(2000, Number(limit) || 500);
   const skip = (Number(page) - 1) * parsedLimit;
-  const total = await Product.countDocuments(query);
   let find = Product.find(query)
     .populate('category', 'name slug')
     .sort(sortOption)
@@ -255,7 +254,10 @@ const getProducts = async (request, reply, { staffView = false } = {}) => {
     ? find.populate('categories', 'name slug').populate('brand', 'name slug logo')
     : find.select(CARD_FIELDS).lean();
 
-  const products = await find;
+  const [total, products] = await Promise.all([
+    Product.countDocuments(query),
+    find
+  ]);
   let items = isStaff ? products.map(normalizeProduct) : products.map(toCard);
   // Second pass on what the shopper will actually be shown
   if (term && !isStaff) {
@@ -303,9 +305,14 @@ const getProductBySkuOrSlug = async (request, reply) => {
   })
     .populate('category', 'name slug')
     .populate('categories', 'name slug')
-    .populate('brand', 'name slug logo website originCountry');
+    .populate('brand', 'name slug logo website originCountry')
+    .lean();
 
   if (!product) {
+    throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
+  }
+
+  if (product.status !== 'PUBLISHED' && !isStaffRequest(request)) {
     throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
   }
 
@@ -313,11 +320,10 @@ const getProductBySkuOrSlug = async (request, reply) => {
     category: product.category?._id,
     _id: { $ne: product._id },
     status: 'PUBLISHED'
-  }).limit(4).select('name sku oem oemPartNumber alternatePartNumbers pricing images condition status');
-
-  if (product.status !== 'PUBLISHED' && !isStaffRequest(request)) {
-    throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
-  }
+  })
+    .limit(4)
+    .select('name sku slug oem oemPartNumber alternatePartNumbers pricing images condition status')
+    .lean();
   const present = (doc) => toPublic(normalizeProduct(doc), doc);
   const normalized = present(product);
 

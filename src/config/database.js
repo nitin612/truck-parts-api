@@ -14,8 +14,8 @@ const connectDB = async () => {
   const options = {
     autoIndex: true,
     serverSelectionTimeoutMS: 5000,
-    // Many short-lived instances each hold a pool; keep them small so Atlas connection limits hold under load
-    maxPoolSize: 10,
+    // Keep per-instance pools compact so concurrent serverless bursts do not exhaust Atlas connection caps
+    maxPoolSize: 4,
     maxIdleTimeMS: 60000
   };
 

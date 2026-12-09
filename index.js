@@ -97,7 +97,7 @@ const rateLimitRedis = process.env.REDIS_URL
 if (rateLimitRedis) rateLimitRedis.on('error', (err) => fastify.log.warn({ err: err.message }, 'Rate limit Redis error'));
 
 fastify.register(require('@fastify/rate-limit'), {
-  max: isDev ? 5000 : 150,
+  max: isDev ? 5000 : 300,
   timeWindow: '1 minute',
   ...(rateLimitRedis && { redis: rateLimitRedis, nameSpace: 'aurex-rl:', skipOnError: true }),
 });
@@ -226,7 +226,7 @@ fastify.addHook('onSend', (request, reply, payload, done) => {
     !reply.getHeader('cache-control') &&
     CACHEABLE_GET.test(request.url)
   ) {
-    reply.header('Cache-Control', 'public, max-age=0, s-maxage=60, stale-while-revalidate=600');
+    reply.header('Cache-Control', 'public, max-age=0, s-maxage=300, stale-while-revalidate=3600');
   }
   done(null, payload);
 });
