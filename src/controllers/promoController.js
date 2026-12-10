@@ -1,5 +1,9 @@
 const Coupon = require('../models/Coupon');
 const CustomError = require('../utils/CustomError');
+const { PERMANENT_COUPONS, isPermanentCoupon } = require('../services/couponService');
+
+const permanentPromoError = (code) =>
+  new CustomError(`${code} is a permanent promo code. It can't be switched off, changed or deleted.`, 400, 'PERMANENT_PROMO');
 
 const getPromos = async (request, reply) => {
   const coupons = await Coupon.find().sort({ createdAt: -1 });
@@ -36,6 +40,21 @@ const getActivePromos = async (request, reply) => {
       maxDiscount: c.maximumDiscount || null,
       active: true
     }));
+
+  // Permanent codes are always on offer, even if their database record is missing or out of date.
+  for (const [code, terms] of Object.entries(PERMANENT_COUPONS)) {
+    if (items.some((i) => i.code === code)) continue;
+    items.push({
+      code,
+      label: terms.description,
+      type: terms.discountType,
+      value: terms.discountValue,
+      pct: terms.discountType === 'PERCENTAGE' ? terms.discountValue : 0,
+      minOrder: 0,
+      maxDiscount: null,
+      active: true
+    });
+  }
 
   reply.send({
     success: true,
@@ -89,6 +108,9 @@ const createPromo = async (request, reply) => {
 const updatePromo = async (request, reply) => {
   const code = (request.params.code || '').trim().toUpperCase();
   const { active, pct, label } = request.body || {};
+  if (isPermanentCoupon(code) && (active === false || (pct !== undefined && Number(pct) !== PERMANENT_COUPONS[code].discountValue))) {
+    throw permanentPromoError(code);
+  }
 
   const coupon = await Coupon.findOne({ code });
   if (!coupon) {
@@ -118,6 +140,7 @@ const updatePromo = async (request, reply) => {
 
 const deletePromo = async (request, reply) => {
   const code = (request.params.code || '').trim().toUpperCase();
+  if (isPermanentCoupon(code)) throw permanentPromoError(code);
   const deleted = await Coupon.findOneAndDelete({ code });
   if (!deleted) {
     throw new CustomError('Promo code not found', 404, 'PROMO_NOT_FOUND');

@@ -54,9 +54,16 @@ const cartSchema = new mongoose.Schema({
   totalWeightKg: {
     type: Number,
     default: 0
+  },
+  // Populated on guest carts so abandoned anonymous carts expire automatically (logged-in carts stay null).
+  expiresAt: {
+    type: Date,
+    default: null
   }
 }, {
   timestamps: true
 });
+
+cartSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports = mongoose.model('Cart', cartSchema);

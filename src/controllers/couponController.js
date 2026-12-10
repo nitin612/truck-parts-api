@@ -1,16 +1,12 @@
 const Coupon = require('../models/Coupon');
 const CustomError = require('../utils/CustomError');
+const { findUsableCoupon } = require('../services/couponService');
 
 const validateCoupon = async (request, reply) => {
   const { code, cartSubtotal = 0 } = request.body;
   if (!code) throw new CustomError('Coupon code is required', 400, 'CODE_REQUIRED');
 
-  const coupon = await Coupon.findOne({
-    code: code.trim().toUpperCase(),
-    isActive: true,
-    startDate: { $lte: new Date() },
-    endDate: { $gte: new Date() }
-  });
+  const coupon = await findUsableCoupon(code);
 
   if (!coupon) {
     throw new CustomError('Invalid or expired coupon code', 400, 'INVALID_COUPON');

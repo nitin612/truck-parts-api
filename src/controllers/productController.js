@@ -2,6 +2,7 @@ const Product = require('../models/Product');
 const Category = require('../models/Category');
 const Brand = require('../models/Brand');
 const CustomError = require('../utils/CustomError');
+const cache = require('../utils/cache');
 const { stripSupplierCodes, looksLikeSupplierCode } = require('../utils/supplierCodes');
 const { uploadImage, deleteImage } = require('../services/cloudinaryService');
 const { notifyProductChange, productChangePaths } = require('../services/indexNowService');
@@ -44,9 +45,13 @@ const normalizeProduct = (p) => {
     publicationStatus: obj.status || 'PUBLISHED',
     isPublished: obj.status !== 'DRAFT' && obj.status !== 'ARCHIVED',
     isVisible: obj.status !== 'DRAFT' && obj.status !== 'ARCHIVED',
-    lead: obj.leadTimeDays ? `${obj.leadTimeDays} days` : (obj.lead || 'Ships in 24 hrs'),
-    rating: obj.rating ?? 4.8,
-    reviews: obj.reviewCount ?? obj.reviews ?? 12,
+    // 'Ships in 24 hrs' was an old blanket default rather than a real lead time, so it is not shown.
+    lead: obj.leadTimeDays
+      ? `${obj.leadTimeDays} days`
+      : /^ships in 24 ?hrs?$/i.test(String(obj.lead || '').trim()) ? '' : (obj.lead || ''),
+    // Only real approved reviews count (reviewController keeps these in step); never invent a score.
+    rating: Number(obj.reviewCount) > 0 ? Number(obj.rating) || 0 : 0,
+    reviews: Number(obj.reviewCount) > 0 ? Number(obj.reviewCount) : 0,
     badge: obj.badge || (obj.isFeatured ? 'Popular' : ''),
     desc: obj.description || obj.desc || '',
     specs: (obj.specs && Object.keys(obj.specs).length > 0) ? obj.specs : (obj.technicalSpecifications || {}),
@@ -143,198 +148,220 @@ const getProducts = async (request, reply, { staffView = false } = {}) => {
   // route (which requires a staff login) asks for the staff view.
   const isStaff = staffView && isStaffRequest(request);
 
-  // Shoppers only ever see published parts; staff tools can list drafts and archived lines too.
-  const query = {};
-  if (!isStaff) {
-    query.status = 'PUBLISHED';
-  } else if (request.query?.status) {
-    query.status = request.query.status;
-  }
+  const isSimplePublicQuery =
+    !isStaff &&
+    !brand && !make && !model && !year && !condition && !placement &&
+    !search && !minPrice && !maxPrice && !inStock &&
+    isFeatured === undefined && isNewProduct === undefined && isPOA === undefined;
 
-  if (category && category !== 'All') {
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(category);
-    const cat = await Category.findOne({ $or: [{ _id: isObjectId ? category : null }, { slug: category }] });
-    const targetSlug = cat ? cat.slug : category;
-    const catId = cat ? cat._id : (isObjectId ? category : null);
-
-    const catConditions = [
-      { categorySlug: targetSlug },
-      ...(catId ? [
-        { category: catId },
-        { category: String(catId) },
-        { categories: catId },
-        { categories: String(catId) }
-      ] : [])
-    ];
-
-    if (!query.$and) query.$and = [];
-    query.$and.push({ $or: catConditions });
-  }
-
-  if (brand) {
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(brand);
-    const br = await Brand.findOne({ $or: [{ _id: isObjectId ? brand : null }, { slug: brand }] });
-    const brId = br ? br._id : (isObjectId ? brand : null);
-    if (brId) {
-      if (!query.$and) query.$and = [];
-      query.$and.push({
-        $or: [
-          { brand: brId },
-          { brand: String(brId) },
-          { brandName: br?.name || brand }
-        ]
-      });
+  const runQuery = async () => {
+    // Shoppers only ever see published parts; staff tools can list drafts and archived lines too.
+    const query = {};
+    if (!isStaff) {
+      query.status = 'PUBLISHED';
+    } else if (request.query?.status) {
+      query.status = request.query.status;
     }
-  }
 
-  if (make) query['fitments.make'] = { $regex: new RegExp(`^${escapeRegExp(make)}$`, 'i') };
-  if (model) query['fitments.model'] = { $regex: new RegExp(escapeRegExp(model), 'i') };
-  if (year) {
-    const numYear = parseInt(year, 10);
-    query['fitments.yearFrom'] = { $lte: numYear };
-    query['fitments.yearTo'] = { $gte: numYear };
-  }
+    if (category && category !== 'All') {
+      const isObjectId = /^[0-9a-fA-F]{24}$/.test(category);
+      const cat = await Category.findOne({ $or: [{ _id: isObjectId ? category : null }, { slug: category }] }).lean();
+      const targetSlug = cat ? cat.slug : category;
+      const catId = cat ? cat._id : (isObjectId ? category : null);
 
-  if (condition) query.condition = condition;
-  if (placement) query.placementPosition = placement;
-  if (isFeatured !== undefined) query.isFeatured = isFeatured === 'true';
-  if (isNewProduct !== undefined) query.isNewProduct = isNewProduct === 'true';
-  if (isPOA !== undefined) query['pricing.isPOA'] = isPOA === 'true';
-  if (inStock === 'true') query['inventory.stock'] = { $gt: 0 };
+      const catConditions = [
+        { categorySlug: targetSlug },
+        ...(catId ? [
+          { category: catId },
+          { category: String(catId) },
+          { categories: catId },
+          { categories: String(catId) }
+        ] : [])
+      ];
 
-  if (minPrice || maxPrice) {
-    query['pricing.sellingPrice'] = {};
-    if (minPrice) query['pricing.sellingPrice'].$gte = Number(minPrice);
-    if (maxPrice) query['pricing.sellingPrice'].$lte = Number(maxPrice);
-  }
+      if (!query.$and) query.$and = [];
+      query.$and.push({ $or: catConditions });
+    }
 
-  // Search. Staff can find a part by any number we hold for it. Shoppers search Aurex
-  const term = String(search || '').trim().slice(0, 80);
-  if (term) {
-    const words = term.split(/[\s,*]+/).filter(Boolean);
-    const wordConditions = words.map((w) => {
-      const wrx = { $regex: escapeRegExp(w), $options: 'i' };
-      return {
-        $or: [
-          { sku: wrx },
-          { name: wrx },
-          { oem: wrx },
-          { oemPartNumber: wrx },
-          { alternatePartNumbers: wrx },
-          { sub: wrx },
-          { fit: wrx },
-          { shortDescription: wrx },
-          { description: wrx }
-        ]
-      };
-    });
-    if (!query.$and) query.$and = [];
-    query.$and.push(...wordConditions);
-  }
-
-  let sortOption = { sku: 1 };
-  if (sort === 'price_asc') sortOption = { 'pricing.sellingPrice': 1 };
-  else if (sort === 'price_desc') sortOption = { 'pricing.sellingPrice': -1 };
-  else if (sort === 'name_asc') sortOption = { name: 1 };
-  else if (sort === 'newest') sortOption = { createdAt: -1 };
-  // Parts ticked "Best Seller" in the admin lead, so the homepage list doesn't hinge on review counts.
-  else if (sort === 'popular') sortOption = { isBestSeller: -1, reviewCount: -1, rating: -1, sku: 1 };
-
-  const parsedLimit = Math.min(2000, Number(limit) || 500);
-  const skip = (Number(page) - 1) * parsedLimit;
-  let find = Product.find(query)
-    .populate('category', 'name slug')
-    .sort(sortOption)
-    .skip(skip)
-    .limit(parsedLimit);
-
-  // Listing pages only draw cards, so the public list carries card fields once.
-  // (The full document was ~8 KB per part and was sent three times over.)
-  find = isStaff
-    ? find.populate('categories', 'name slug').populate('brand', 'name slug logo')
-    : find.select(CARD_FIELDS).lean();
-
-  const [total, products] = await Promise.all([
-    Product.countDocuments(query),
-    find
-  ]);
-  let items = isStaff ? products.map(normalizeProduct) : products.map(toCard);
-  // Second pass on what the shopper will actually be shown
-  if (term && !isStaff) {
-    const words = term.toLowerCase().split(/[\s,*]+/).filter(Boolean);
-    items = items.filter((c) => {
-      const combined = `${c.sku} ${c.name} ${c.sub || ''} ${c.fit || ''} ${c.shortDescription || ''} ${c.desc || ''} ${(c.alternatePartNumbers || []).join(' ')} ${c.oem || ''}`.toLowerCase();
-      return words.every((w) => combined.includes(w));
-    });
-  }
-
-  reply.send({
-    success: true,
-    count: items.length,
-    ...(isStaff ? { items } : {}),
-    data: {
-      products: items,
-      pagination: {
-        total: term && !isStaff ? items.length : total,
-        page: Number(page),
-        pages: Math.ceil(total / parsedLimit),
-        limit: parsedLimit
+    if (brand) {
+      const isObjectId = /^[0-9a-fA-F]{24}$/.test(brand);
+      const br = await Brand.findOne({ $or: [{ _id: isObjectId ? brand : null }, { slug: brand }] }).lean();
+      const brId = br ? br._id : (isObjectId ? brand : null);
+      if (brId) {
+        if (!query.$and) query.$and = [];
+        query.$and.push({
+          $or: [
+            { brand: brId },
+            { brand: String(brId) },
+            { brandName: br?.name || brand }
+          ]
+        });
       }
     }
-  });
+
+    if (make) query['fitments.make'] = { $regex: new RegExp(`^${escapeRegExp(make)}$`, 'i') };
+    if (model) query['fitments.model'] = { $regex: new RegExp(escapeRegExp(model), 'i') };
+    if (year) {
+      const numYear = parseInt(year, 10);
+      query['fitments.yearFrom'] = { $lte: numYear };
+      query['fitments.yearTo'] = { $gte: numYear };
+    }
+
+    if (condition) query.condition = condition;
+    if (placement) query.placementPosition = placement;
+    if (isFeatured !== undefined) query.isFeatured = isFeatured === 'true';
+    if (isNewProduct !== undefined) query.isNewProduct = isNewProduct === 'true';
+    if (isPOA !== undefined) query['pricing.isPOA'] = isPOA === 'true';
+    if (inStock === 'true') query['inventory.stock'] = { $gt: 0 };
+
+    if (minPrice || maxPrice) {
+      query['pricing.sellingPrice'] = {};
+      if (minPrice) query['pricing.sellingPrice'].$gte = Number(minPrice);
+      if (maxPrice) query['pricing.sellingPrice'].$lte = Number(maxPrice);
+    }
+
+    // Search. Staff can find a part by any number we hold for it. Shoppers search Aurex
+    const term = String(search || '').trim().slice(0, 80);
+    if (term) {
+      const words = term.split(/[\s,*]+/).filter(Boolean);
+      const wordConditions = words.map((w) => {
+        const wrx = { $regex: escapeRegExp(w), $options: 'i' };
+        return {
+          $or: [
+            { sku: wrx },
+            { name: wrx },
+            { oem: wrx },
+            { oemPartNumber: wrx },
+            { alternatePartNumbers: wrx },
+            { sub: wrx },
+            { fit: wrx },
+            { shortDescription: wrx },
+            { description: wrx }
+          ]
+        };
+      });
+      if (!query.$and) query.$and = [];
+      query.$and.push(...wordConditions);
+    }
+
+    let sortOption = { sku: 1 };
+    if (sort === 'price_asc') sortOption = { 'pricing.sellingPrice': 1 };
+    else if (sort === 'price_desc') sortOption = { 'pricing.sellingPrice': -1 };
+    else if (sort === 'name_asc') sortOption = { name: 1 };
+    else if (sort === 'newest') sortOption = { createdAt: -1 };
+    // Parts ticked "Best Seller" in the admin lead, so the homepage list doesn't hinge on review counts.
+    else if (sort === 'popular') sortOption = { isBestSeller: -1, reviewCount: -1, rating: -1, sku: 1 };
+
+    const parsedLimit = Math.min(2000, Number(limit) || 500);
+    const skip = (Number(page) - 1) * parsedLimit;
+    let find = Product.find(query)
+      .populate('category', 'name slug')
+      .sort(sortOption)
+      .skip(skip)
+      .limit(parsedLimit);
+
+    // Listing pages only draw cards, so the public list carries card fields once.
+    find = isStaff
+      ? find.populate('categories', 'name slug').populate('brand', 'name slug logo')
+      : find.select(CARD_FIELDS).lean();
+
+    const [total, products] = await Promise.all([
+      Product.countDocuments(query),
+      find
+    ]);
+    let items = isStaff ? products.map(normalizeProduct) : products.map(toCard);
+    if (term && !isStaff) {
+      const words = term.toLowerCase().split(/[\s,*]+/).filter(Boolean);
+      items = items.filter((c) => {
+        const combined = `${c.sku} ${c.name} ${c.sub || ''} ${c.fit || ''} ${c.shortDescription || ''} ${c.desc || ''} ${(c.alternatePartNumbers || []).join(' ')} ${c.oem || ''}`.toLowerCase();
+        return words.every((w) => combined.includes(w));
+      });
+    }
+
+    return {
+      success: true,
+      count: items.length,
+      ...(isStaff ? { items } : {}),
+      data: {
+        products: items,
+        pagination: {
+          total: term && !isStaff ? items.length : total,
+          page: Number(page),
+          pages: Math.ceil(total / parsedLimit),
+          limit: parsedLimit
+        }
+      }
+    };
+  };
+
+  const responsePayload = isSimplePublicQuery
+    ? await cache.wrap('catalogue', `list:${category || 'all'}:${sort}:${page}:${limit}`, 180, runQuery)
+    : await runQuery();
+
+  reply.send(responsePayload);
 };
 
 const getProductBySkuOrSlug = async (request, reply) => {
   const { identifier } = request.params;
-  const isObjectId = /^[0-9a-fA-F]{24}$/.test(identifier);
   const cleanId = String(identifier || '').trim();
-  const lowerId = cleanId.toLowerCase();
-  const upperId = cleanId.toUpperCase();
+  const staffCaller = isStaffRequest(request);
 
-  const product = await Product.findOne({
-    $or: [
-      ...(isObjectId ? [{ _id: identifier }] : []),
-      { sku: upperId },
-      { sku: cleanId },
-      { slug: lowerId },
-      { slug: cleanId },
-      { legacySlugs: lowerId },
-      { legacySlugs: cleanId },
-      { legacySlugs: upperId }
-    ]
-  })
-    .populate('category', 'name slug')
-    .populate('categories', 'name slug')
-    .populate('brand', 'name slug logo website originCountry')
-    .lean();
+  const loadDetail = async () => {
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(cleanId);
+    const lowerId = cleanId.toLowerCase();
+    const upperId = cleanId.toUpperCase();
 
-  if (!product) {
-    throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
-  }
+    const product = await Product.findOne({
+      $or: [
+        ...(isObjectId ? [{ _id: cleanId }] : []),
+        { sku: upperId },
+        { sku: cleanId },
+        { slug: lowerId },
+        { slug: cleanId },
+        { legacySlugs: lowerId },
+        { legacySlugs: cleanId },
+        { legacySlugs: upperId }
+      ]
+    })
+      .populate('category', 'name slug')
+      .populate('categories', 'name slug')
+      .populate('brand', 'name slug logo website originCountry')
+      .lean();
 
-  if (product.status !== 'PUBLISHED' && !isStaffRequest(request)) {
-    throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
-  }
-
-  const relatedProducts = await Product.find({
-    category: product.category?._id,
-    _id: { $ne: product._id },
-    status: 'PUBLISHED'
-  })
-    .limit(4)
-    .select('name sku slug oem oemPartNumber alternatePartNumbers pricing images condition status')
-    .lean();
-  const present = (doc) => toPublic(normalizeProduct(doc), doc);
-  const normalized = present(product);
-
-  reply.send({
-    success: true,
-    product: normalized,
-    data: {
-      product: normalized,
-      relatedProducts: relatedProducts.map(present)
+    if (!product) {
+      throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
     }
-  });
+
+    if (product.status !== 'PUBLISHED' && !staffCaller) {
+      throw new CustomError('Truck part not found', 404, 'PRODUCT_NOT_FOUND');
+    }
+
+    const relatedProducts = await Product.find({
+      category: product.category?._id,
+      _id: { $ne: product._id },
+      status: 'PUBLISHED'
+    })
+      .limit(4)
+      .select('name sku slug oem oemPartNumber alternatePartNumbers pricing images condition status')
+      .lean();
+    const present = (doc) => toPublic(normalizeProduct(doc), doc);
+    const normalized = present(product);
+
+    return {
+      success: true,
+      product: normalized,
+      data: {
+        product: normalized,
+        relatedProducts: relatedProducts.map(present)
+      }
+    };
+  };
+
+  const payload = !staffCaller
+    ? await cache.wrap('catalogue', `detail:${cleanId.toLowerCase()}`, 180, loadDetail)
+    : await loadDetail();
+
+  reply.send(payload);
 };
 
 const crossReferenceLookup = async (request, reply) => {
@@ -486,14 +513,39 @@ const prepareProductPayload = async (body, existing = null) => {
   if (p.desc) p.description = p.desc;
   if (p.oem) p.oemPartNumber = p.oem;
 
+  // Freight dimensions & shipping class (used by Transdirect quotes & checkout calculation)
+  if (p.dimensions && typeof p.dimensions === 'object') {
+    const existingDims = existing?.dimensions?.toObject
+      ? existing.dimensions.toObject()
+      : (existing?.dimensions || {});
+    const toPos = (val, fallback) => {
+      if (val === undefined || val === null || val === '') return fallback;
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : fallback;
+    };
+    p.dimensions = {
+      lengthCm: toPos(p.dimensions.lengthCm, existingDims.lengthCm ?? 0),
+      widthCm: toPos(p.dimensions.widthCm, existingDims.widthCm ?? 0),
+      heightCm: toPos(p.dimensions.heightCm, existingDims.heightCm ?? 0),
+      // A 0 kg parcel cannot be quoted, so 0 keeps the saved weight like a blank field does.
+      weightKg: Number(p.dimensions.weightKg) > 0 ? toPos(p.dimensions.weightKg, existingDims.weightKg ?? 1.0) : (existingDims.weightKg ?? 1.0)
+    };
+  }
+  if (p.shippingClass && ['PARCEL', 'OVERSIZED_BULKY', 'PALLET_HEAVY', 'DANGEROUS_GOODS'].includes(p.shippingClass)) {
+    p.shippingClass = p.shippingClass;
+  } else if ('shippingClass' in p) {
+    delete p.shippingClass;
+  }
+
   return p;
 };
 
 // The fields that decide which storefront URLs a product occupies (for IndexNow and storefront snapshots).
 const searchState = (product) => ({ sku: product.sku, status: product.status, categorySlug: product.categorySlug });
 
-// Changes to a part that is, or was, public: rebuild the storefront snapshots and ask Bing to re-crawl.
+// Changes to a part that is, or was, public: invalidate cache, rebuild snapshots and notify Bing.
 const publishProductChange = async (before, after, log) => {
+  await cache.invalidate('catalogue');
   if (!productChangePaths(before, after).length) return;
   await requestStorefrontRebuild(log);
   await notifyProductChange(before, after, log);

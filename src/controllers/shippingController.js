@@ -1,7 +1,12 @@
-const { calculateFreightRates, trackShipment } = require('../services/shippingService');
+const {
+  calculateFreightRates,
+  getLiveFreightQuotes,
+  trackLiveShipment
+} = require('../services/shippingService');
+const transdirectService = require('../services/transdirectService');
 
 const getShippingRates = async (request, reply) => {
-  const { totalWeightKg = 5, postalCode = '2000', hasForklift = true } = request.query;
+  const { totalWeightKg = 5, postalCode = '2000', hasForklift = true } = request.query || {};
 
   const rates = calculateFreightRates({
     totalWeightKg: Number(totalWeightKg),
@@ -11,13 +16,28 @@ const getShippingRates = async (request, reply) => {
 
   reply.send({
     success: true,
-    data: { rates }
+    data: { rates, transdirectConfigured: transdirectService.isConfigured() }
+  });
+};
+
+const getLiveQuotes = async (request, reply) => {
+  const { items = [], receiver = {}, hasForklift = true } = request.body || {};
+  const result = await getLiveFreightQuotes({
+    items: Array.isArray(items) ? items : [],
+    receiver: receiver && typeof receiver === 'object' ? receiver : {},
+    hasForklift: hasForklift !== false
+  });
+
+  reply.send({
+    success: true,
+    ...result,
+    data: result
   });
 };
 
 const getTrackingInfo = async (request, reply) => {
-  const { carrier, trackingNumber } = request.params;
-  const tracking = trackShipment(carrier, trackingNumber);
+  const { carrier, trackingNumber, reference } = request.params || {};
+  const tracking = await trackLiveShipment(carrier, trackingNumber || reference);
 
   reply.send({
     success: true,
@@ -27,5 +47,6 @@ const getTrackingInfo = async (request, reply) => {
 
 module.exports = {
   getShippingRates,
+  getLiveQuotes,
   getTrackingInfo
 };

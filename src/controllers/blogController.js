@@ -3,57 +3,101 @@ const CustomError = require('../utils/CustomError');
 const { uploadImage, deleteImage } = require('../services/cloudinaryService');
 const fs = require('fs');
 const escapeRegExp = require('../utils/escapeRegExp');
+const cache = require('../utils/cache');
+const { getRedisClient, isRedisReady } = require('../config/redis');
 // Articles have build-time HTML snapshots on the storefront, so edits trigger a rebuild.
 const { requestStorefrontRebuild } = require('../services/storefrontRebuildService');
 
-const getBlogs = async (request, reply) => {
-  const { tag, category, search, page = 1, limit = 10 } = request.query;
-  const filter = { isPublished: true };
+const BLOG_VIEWS_HASH = 'aurex:blog:views';
 
-  if (tag) filter.tags = tag;
-  if (category) filter.category = category;
-  if (search) {
-    filter.$or = [
-      { title: { $regex: escapeRegExp(search), $options: 'i' } },
-      { summary: { $regex: escapeRegExp(search), $options: 'i' } }
-    ];
+const recordBlogView = (slug, blogId) => {
+  const redis = getRedisClient();
+  if (redis && isRedisReady()) {
+    redis.hincrby(BLOG_VIEWS_HASH, String(slug), 1).catch(() => {});
+    return;
   }
+  Blog.updateOne({ _id: blogId }, { $inc: { viewsCount: 1 } }).catch(() => {});
+};
 
-  const skip = (Number(page) - 1) * Number(limit);
-  const total = await Blog.countDocuments(filter);
-  const blogs = await Blog.find(filter)
-    .sort({ publishedAt: -1 })
-    .skip(skip)
-    .limit(Number(limit));
-
-  reply.send({
-    success: true,
-    data: {
-      blogs,
-      pagination: {
-        total,
-        page: Number(page),
-        pages: Math.ceil(total / Number(limit)),
-        limit: Number(limit)
-      }
+const flushBlogViews = async () => {
+  const redis = getRedisClient();
+  if (!redis || !isRedisReady()) return { flushed: 0 };
+  const map = await redis.hgetall(BLOG_VIEWS_HASH).catch(() => null);
+  if (!map || !Object.keys(map).length) return { flushed: 0 };
+  const ops = [];
+  for (const [slug, countStr] of Object.entries(map)) {
+    const count = parseInt(countStr, 10);
+    if (count > 0) {
+      ops.push({ updateOne: { filter: { slug }, update: { $inc: { viewsCount: count } } } });
+      await redis.hincrby(BLOG_VIEWS_HASH, slug, -count).catch(() => {});
     }
-  });
+  }
+  if (ops.length > 0) await Blog.bulkWrite(ops);
+  return { flushed: ops.length };
+};
+
+const getBlogs = async (request, reply) => {
+  const { tag, category, type, search, page = 1, limit = 10 } = request.query || {};
+  const canCache = !search;
+
+  const run = async () => {
+    const filter = { isPublished: true };
+    if (tag) filter.tags = tag;
+    if (category) filter.category = category;
+    if (type) filter.type = type;
+    if (search) {
+      filter.$or = [
+        { title: { $regex: escapeRegExp(search), $options: 'i' } },
+        { summary: { $regex: escapeRegExp(search), $options: 'i' } }
+      ];
+    }
+
+    const skip = (Number(page) - 1) * Number(limit);
+    const [total, blogs] = await Promise.all([
+      Blog.countDocuments(filter),
+      Blog.find(filter).sort({ publishedAt: -1 }).skip(skip).limit(Number(limit)).lean()
+    ]);
+
+    return {
+      success: true,
+      data: {
+        blogs,
+        pagination: {
+          total,
+          page: Number(page),
+          pages: Math.ceil(total / Number(limit)),
+          limit: Number(limit)
+        }
+      }
+    };
+  };
+
+  const payload = canCache
+    ? await cache.wrap('blogs', `list:${tag || ''}:${category || ''}:${type || ''}:${page}:${limit}`, 300, run)
+    : await run();
+
+  reply.send(payload);
 };
 
 const getBlogBySlug = async (request, reply) => {
-  const blog = await Blog.findOne({ slug: request.params.slug, isPublished: true });
-  if (!blog) throw new CustomError('Article not found', 404, 'BLOG_NOT_FOUND');
+  const slug = String(request.params.slug || '');
+  const payload = await cache.wrap('blogs', `slug:${slug}`, 300, async () => {
+    const blog = await Blog.findOne({ slug, isPublished: true }).lean();
+    if (!blog) throw new CustomError('Article not found', 404, 'BLOG_NOT_FOUND');
 
-  blog.viewsCount = (blog.viewsCount || 0) + 1;
-  await blog.save();
+    const related = await Blog.find({
+      category: blog.category,
+      _id: { $ne: blog._id },
+      isPublished: true
+    }).limit(3).select('title slug coverImage publishedAt readTimeMinutes').lean();
 
-  const related = await Blog.find({
-    category: blog.category,
-    _id: { $ne: blog._id },
-    isPublished: true
-  }).limit(3).select('title slug coverImage publishedAt readTimeMinutes');
+    return { success: true, data: { blog, related } };
+  });
 
-  reply.send({ success: true, data: { blog, related } });
+  if (payload?.data?.blog?._id) {
+    recordBlogView(slug, payload.data.blog._id);
+  }
+  reply.send(payload);
 };
 
 const mongoose = require('mongoose');
@@ -117,6 +161,7 @@ const adminCreateBlog = async (request, reply) => {
   }
 
   const blog = await Blog.create(data);
+  await cache.invalidate('blogs');
   await requestStorefrontRebuild(request.log);
   reply.status(201).send({ success: true, message: 'Article created successfully', data: { blog }, blog });
 };
@@ -168,6 +213,7 @@ const adminUpdateBlog = async (request, reply) => {
 
   Object.assign(blog, data);
   await blog.save();
+  await cache.invalidate('blogs');
   await requestStorefrontRebuild(request.log);
 
   reply.send({ success: true, message: 'Article updated successfully', data: { blog }, blog });
@@ -180,6 +226,7 @@ const adminDeleteBlog = async (request, reply) => {
 
   if (blog.coverImage?.publicId) await deleteImage(blog.coverImage.publicId);
   await blog.deleteOne();
+  await cache.invalidate('blogs');
   await requestStorefrontRebuild(request.log);
 
   reply.send({ success: true, message: 'Article deleted successfully' });
@@ -192,5 +239,6 @@ module.exports = {
   adminGetBlogById,
   adminCreateBlog,
   adminUpdateBlog,
-  adminDeleteBlog
+  adminDeleteBlog,
+  flushBlogViews
 };

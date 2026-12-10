@@ -65,6 +65,7 @@ const errorHandler = (error, request, reply) => {
 
   reply.status(statusCode).send({
     success: false,
+    requestId: request.id,
     error: {
       code: errorCode,
       message,

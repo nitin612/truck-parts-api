@@ -1,7 +1,19 @@
 require('dotenv').config();
+const crypto = require('crypto');
+const { getRedisClient, isRedisReady } = require('./src/config/redis');
+const cache = require('./src/utils/cache');
+const { getBreakerStates } = require('./src/utils/circuitBreaker');
+
 const fastify = require('fastify')({
   // Vercel terminates the connection: without this every visitor shares one rate-limit bucket.
   trustProxy: true,
+  genReqId: (req) => {
+    const incoming = req.headers['x-request-id'];
+    if (typeof incoming === 'string' && /^[A-Za-z0-9_.-]{6,64}$/.test(incoming)) {
+      return incoming;
+    }
+    return crypto.randomUUID();
+  },
   logger: {
     level: process.env.NODE_ENV === 'production' ? 'info' : 'debug',
     redact: [
@@ -65,8 +77,13 @@ fastify.register(require('@fastify/cors'), {
     'x-session-id',
     'X-Session-Id',
     'x-cart-session',
-    'X-Cart-Session'
-  ]
+    'X-Cart-Session',
+    'Idempotency-Key',
+    'idempotency-key',
+    'X-Request-Id',
+    'x-request-id'
+  ],
+  exposedHeaders: ['X-Request-Id']
 });
 
 // Gracefully handle empty JSON payloads when Content-Type: application/json is set
@@ -91,10 +108,7 @@ fastify.register(require('@fastify/helmet'), { global: true });
 // Vercel runs several instances, each with its own memory, so in-memory limits only count the requests one
 // instance happens to see. With REDIS_URL set (e.g. an Upstash rediss:// URL) every instance shares one count.
 // If Redis is unreachable the limiter lets requests through (skipOnError) rather than taking the API down.
-const rateLimitRedis = process.env.REDIS_URL
-  ? new (require('ioredis'))(process.env.REDIS_URL, { connectTimeout: 1000, maxRetriesPerRequest: 1, enableOfflineQueue: false, lazyConnect: false })
-  : null;
-if (rateLimitRedis) rateLimitRedis.on('error', (err) => fastify.log.warn({ err: err.message }, 'Rate limit Redis error'));
+const rateLimitRedis = getRedisClient(fastify.log);
 
 fastify.register(require('@fastify/rate-limit'), {
   max: isDev ? 5000 : 300,
@@ -218,6 +232,9 @@ fastify.setErrorHandler(errorHandler);
 // Anything carrying credentials (staff see drafts and full documents) is never cached.
 const CACHEABLE_GET = /^\/api(\/v1)?\/(products|categories|brands|carousel|blogs|settings|promos\/active|payments\/config|welcome-offer|cms)(\/|\?|$)/;
 fastify.addHook('onSend', (request, reply, payload, done) => {
+  if (request.id && !reply.getHeader('x-request-id')) {
+    reply.header('X-Request-Id', request.id);
+  }
   const hasCredentials = request.headers.authorization || /(?:^|;\s*)accessToken=/.test(request.headers.cookie || '');
   if (
     request.method === 'GET' &&
@@ -386,12 +403,20 @@ fastify.register(require('./src/routes/feedRoutes'), { prefix: '/api/v1/feeds' }
 // Scheduled jobs (Vercel Cron, see vercel.json)
 fastify.register(require('./src/routes/internalRoutes'), { prefix: '/api/v1/internal' });
 
-// 9. Automated Admin Audit Hook
+// 9. Automated Admin Audit Hook + Latency/Error Telemetry
 const { logAdminAction, inferActionAndDescription } = require('./src/services/auditLogger');
 fastify.addHook('onResponse', async (request, reply) => {
   try {
     const url = request.raw.url || request.url || '';
     const method = request.method;
+    const durationMs = Math.round(reply.elapsedTime || 0);
+
+    if (reply.statusCode >= 500 || durationMs >= 1000) {
+      request.log.warn(
+        { requestId: request.id, method, url, statusCode: reply.statusCode, durationMs },
+        reply.statusCode >= 500 ? 'Server 5xx response' : 'Slow API response'
+      );
+    }
 
     if (
       url.includes('/api/v1/admin') &&
@@ -439,14 +464,53 @@ fastify.get('/', async () => {
 const healthCheckHandler = async () => {
   return {
     status: 'healthy',
-    uptime: process.uptime(),
+    uptime: Math.round(process.uptime()),
+    region: process.env.VERCEL_REGION || 'local',
     dbState: require('mongoose').connection.readyState === 1 ? 'connected' : 'connecting'
   };
+};
+
+const readinessCheckHandler = async (request, reply) => {
+  const mongoose = require('mongoose');
+  const dbReady = mongoose.connection.readyState === 1;
+  let dbPingOk = false;
+  if (dbReady && mongoose.connection.db) {
+    try {
+      await mongoose.connection.db.admin().command({ ping: 1 });
+      dbPingOk = true;
+    } catch {
+      dbPingOk = false;
+    }
+  }
+  const redisConfigured = Boolean(process.env.REDIS_URL);
+  let redisOk = !redisConfigured;
+  if (redisConfigured && rateLimitRedis && isRedisReady()) {
+    try {
+      await rateLimitRedis.ping();
+      redisOk = true;
+    } catch {
+      redisOk = false;
+    }
+  }
+  const ok = dbReady && dbPingOk;
+  return reply.code(ok ? 200 : 503).send({
+    status: ok ? 'ready' : 'degraded',
+    requestId: request.id,
+    region: process.env.VERCEL_REGION || 'local',
+    checks: {
+      mongodb: dbPingOk ? 'ok' : 'down',
+      redis: redisConfigured ? (redisOk ? 'ok' : 'degraded') : 'not_configured',
+    },
+    cache: cache.stats(),
+    breakers: getBreakerStates(),
+  });
 };
 
 fastify.get('/api/health', healthCheckHandler);
 fastify.get('/api/v1/health', healthCheckHandler);
 fastify.get('/health', healthCheckHandler);
+fastify.get('/api/v1/ready', readinessCheckHandler);
+fastify.get('/ready', readinessCheckHandler);
 
 // Server Initialization
 const socketService = require('./src/services/socketService');

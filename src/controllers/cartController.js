@@ -72,8 +72,11 @@ const resolveCart = async (request, reply) => {
   }
 
   let guestCart = await Cart.findOne({ sessionId });
+  const guestExpires = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
   if (!guestCart) {
-    guestCart = await Cart.create({ sessionId, items: [] });
+    guestCart = await Cart.create({ sessionId, items: [], expiresAt: guestExpires });
+  } else if (!guestCart.user) {
+    guestCart.expiresAt = guestExpires;
   }
 
   return { cart: guestCart, sessionId };
@@ -84,7 +87,7 @@ const getCart = async (request, reply) => {
 
   let cart = await Cart.findById(targetCart._id).populate(
     'items.product',
-    'name sku oemPartNumber images pricing coreDeposit dimensions inventory status isBuyable shortDescription badges'
+    'name sku oemPartNumber images pricing coreDeposit dimensions shippingClass inventory status isBuyable shortDescription badges'
   );
   if (!cart) {
     cart = targetCart;

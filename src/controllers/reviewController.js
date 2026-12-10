@@ -3,6 +3,7 @@ const Review = require('../models/Review');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
 const CustomError = require('../utils/CustomError');
+const cache = require('../utils/cache');
 
 /**
  * Get reviews that the currently logged-in user needs to submit
@@ -109,25 +110,30 @@ const createReview = async (request, reply) => {
   // Check if linked to a verified delivered order
   let orderDoc = null;
   if (orderId && mongoose.isValidObjectId(orderId)) {
-    orderDoc = await Order.findOne({ _id: orderId, user: userId }).lean();
+    orderDoc = await Order.findOne({ _id: orderId, user: userId, $and: [{ $or: [{ 'items.product': product._id }, { 'items.sku': product.sku }] }, { $or: [{ orderStatus: 'Delivered' }, { 'shipping.status': 'DELIVERED' }] }] }).lean();
   }
   if (!orderDoc) {
+    // Both conditions must hold: the order contains THIS product AND it was delivered.
+    // (Two `$or` keys in one object silently keep only the last, which matched any delivered order.)
     orderDoc = await Order.findOne({
       user: userId,
-      $or: [
-        { 'items.product': product._id },
-        { 'items.sku': product.sku }
-      ],
-      $or: [
-        { orderStatus: 'Delivered' },
-        { 'shipping.status': 'DELIVERED' }
+      $and: [
+        { $or: [{ 'items.product': product._id }, { 'items.sku': product.sku }] },
+        { $or: [{ orderStatus: 'Delivered' }, { 'shipping.status': 'DELIVERED' }] }
       ]
     }).lean();
+  } else if (
+    !(orderDoc.items || []).some((i) => String(i.product) === String(product._id) || i.sku === product.sku)
+  ) {
+    // An order ID for a different product doesn't verify this one.
+    orderDoc = null;
   }
 
   const isVerifiedPurchase = Boolean(orderDoc);
-  const reviewerName = user.companyName || `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Verified Workshop';
-  const reviewerRole = user.role === 'TRADE_CUSTOMER' ? 'Trade Account Fleet Buyer' : 'Verified Buyer';
+  const reviewerName = user.companyName || `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Aurex Customer';
+  const reviewerRole = isVerifiedPurchase
+    ? (user.role === 'TRADE_CUSTOMER' ? 'Trade Account Fleet Buyer' : 'Verified Buyer')
+    : (user.role === 'TRADE_CUSTOMER' ? 'Trade Account Customer' : 'Customer');
 
   // Check if review already exists for this user and product
   let review = await Review.findOne({ user: userId, product: product._id });
@@ -141,7 +147,9 @@ const createReview = async (request, reply) => {
       review.orderNumber = orderDoc.orderNumber;
       review.isVerifiedPurchase = true;
     }
-    review.isApproved = true;
+    review.reviewerRole = reviewerRole;
+    // Edited text goes back to staff for approval before it is shown again.
+    review.isApproved = false;
     await review.save();
   } else {
     review = await Review.create({
@@ -156,25 +164,25 @@ const createReview = async (request, reply) => {
       reviewerName,
       reviewerRole,
       isVerifiedPurchase,
-      isApproved: true
+      // Staff approve reviews in Admin -> Customer Reviews before they appear or count towards stars.
+      isApproved: false
     });
   }
 
-  // Recalculate genuine product aggregate stats
+  // Recalculate product stars from approved reviews only (an edit can take one out until re-approved)
   const stats = await Review.aggregate([
-    { $match: { product: product._id, isApproved: true } },
+    { $match: { product: product._id, isApproved: true, isFeaturedTestimonial: { $ne: true } } },
     { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
   ]);
-
-  if (stats.length > 0) {
-    product.rating = Math.round(stats[0].avgRating * 10) / 10;
-    product.reviewCount = stats[0].count;
-    await product.save();
-  }
+  product.rating = stats.length > 0 ? Math.round(stats[0].avgRating * 10) / 10 : 0;
+  product.reviewCount = stats.length > 0 ? stats[0].count : 0;
+  await Product.updateOne({ _id: product._id }, { rating: product.rating, reviewCount: product.reviewCount });
+  await cache.invalidate('catalogue').catch(() => {});
 
   reply.status(201).send({
     success: true,
-    message: 'Thank you! Your rating and review has been published.',
+    pendingApproval: true,
+    message: 'Thank you! Your review has been sent to our team and will appear once it is approved.',
     data: {
       review,
       product: {
@@ -205,7 +213,11 @@ const getProductReviews = async (request, reply) => {
     return reply.send({ success: true, count: 0, data: { reviews: [] } });
   }
 
-  const reviews = await Review.find({ product: productFilter, isApproved: true })
+  const reviews = await Review.find({
+    product: productFilter,
+    isApproved: true,
+    isFeaturedTestimonial: { $ne: true }
+  })
     .populate('user', 'firstName lastName companyName role')
     .sort({ createdAt: -1 })
     .lean();
@@ -218,7 +230,7 @@ const getProductReviews = async (request, reply) => {
     truckModelReviewed: r.truckModelReviewed,
     reviewerName: r.reviewerName || (r.user?.companyName ? r.user.companyName : `${r.user?.firstName || ''} ${r.user?.lastName || ''}`.trim()) || 'Verified Fleet Buyer',
     reviewerRole: r.reviewerRole || (r.user?.role === 'TRADE_CUSTOMER' ? 'Trade Account Fleet' : 'Verified Buyer'),
-    isVerifiedPurchase: r.isVerifiedPurchase ?? true,
+    isVerifiedPurchase: Boolean(r.isVerifiedPurchase),
     createdAt: r.createdAt
   }));
 
@@ -287,12 +299,13 @@ const adminToggleReviewApproval = async (request, reply) => {
   // If review is linked to a product, recompute stats
   if (review.product) {
     const stats = await Review.aggregate([
-      { $match: { product: review.product, isApproved: true } },
+      { $match: { product: review.product, isApproved: true, isFeaturedTestimonial: { $ne: true } } },
       { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
     ]);
     const avg = stats.length > 0 ? Math.round(stats[0].avgRating * 10) / 10 : 0;
     const cnt = stats.length > 0 ? stats[0].count : 0;
     await Product.findByIdAndUpdate(review.product, { rating: avg, reviewCount: cnt });
+    await cache.invalidate('catalogue').catch(() => {});
   }
 
   reply.send({
@@ -325,12 +338,13 @@ const adminDeleteReview = async (request, reply) => {
 
   if (prodId) {
     const stats = await Review.aggregate([
-      { $match: { product: prodId, isApproved: true } },
+      { $match: { product: prodId, isApproved: true, isFeaturedTestimonial: { $ne: true } } },
       { $group: { _id: '$product', avgRating: { $avg: '$rating' }, count: { $sum: 1 } } }
     ]);
     const avg = stats.length > 0 ? Math.round(stats[0].avgRating * 10) / 10 : 0;
     const cnt = stats.length > 0 ? stats[0].count : 0;
     await Product.findByIdAndUpdate(prodId, { rating: avg, reviewCount: cnt });
+    await cache.invalidate('catalogue').catch(() => {});
   }
 
   reply.send({ success: true, message: 'Review deleted successfully' });

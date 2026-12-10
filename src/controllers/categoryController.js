@@ -1,6 +1,7 @@
 const Category = require('../models/Category');
 const Product = require('../models/Product');
 const CustomError = require('../utils/CustomError');
+const cache = require('../utils/cache');
 // Category pages have build-time HTML snapshots on the storefront, so edits trigger a rebuild.
 const { requestStorefrontRebuild } = require('../services/storefrontRebuildService');
 const { uploadImage, deleteImage } = require('../services/cloudinaryService');
@@ -25,40 +26,50 @@ const normalizeCategory = (cat, count = 0) => {
 };
 
 const getCategories = async (request, reply) => {
-  const categories = await Category.find({ isActive: true })
-    .populate('parentCategory', 'name slug')
-    .sort({ sortOrder: 1, name: 1 });
+  const payload = await cache.wrap('categories', 'all', 300, async () => {
+    const [categories, counts] = await Promise.all([
+      Category.find({ isActive: true })
+        .populate('parentCategory', 'name slug')
+        .sort({ sortOrder: 1, name: 1 })
+        .lean(),
+      Product.aggregate([
+        { $match: { status: 'PUBLISHED' } },
+        { $unwind: '$categories' },
+        { $group: { _id: '$categories', count: { $sum: 1 } } }
+      ])
+    ]);
 
-  // Get live product counts per category
-  const counts = await Product.aggregate([
-    { $match: { status: 'PUBLISHED' } },
-    { $unwind: '$categories' },
-    { $group: { _id: '$categories', count: { $sum: 1 } } }
-  ]);
+    const countMap = {};
+    counts.forEach((c) => { countMap[c._id.toString()] = c.count; });
 
-  const countMap = {};
-  counts.forEach((c) => { countMap[c._id.toString()] = c.count; });
+    const items = categories.map((cat) => normalizeCategory(cat, countMap[cat._id.toString()] || 0));
 
-  const items = categories.map((cat) => normalizeCategory(cat, countMap[cat._id.toString()] || 0));
-
-  reply.send({
-    success: true,
-    count: items.length,
-    items,
-    data: {
-      categories: items,
-      items
-    }
+    return {
+      success: true,
+      count: items.length,
+      items,
+      data: {
+        categories: items,
+        items
+      }
+    };
   });
+
+  reply.send(payload);
 };
 
 const getCategoryBySlug = async (request, reply) => {
-  const category = await Category.findOne({ slug: request.params.slug, isActive: true })
-    .populate('parentCategory', 'name slug');
-  if (!category) throw new CustomError('Category not found', 404, 'CATEGORY_NOT_FOUND');
+  const slug = String(request.params.slug || '');
+  const payload = await cache.wrap('categories', `slug:${slug}`, 300, async () => {
+    const category = await Category.findOne({ slug, isActive: true })
+      .populate('parentCategory', 'name slug')
+      .lean();
+    if (!category) throw new CustomError('Category not found', 404, 'CATEGORY_NOT_FOUND');
 
-  const subCategories = await Category.find({ parentCategory: category._id, isActive: true });
-  reply.send({ success: true, data: { category, subCategories } });
+    const subCategories = await Category.find({ parentCategory: category._id, isActive: true }).lean();
+    return { success: true, data: { category, subCategories } };
+  });
+  reply.send(payload);
 };
 
 const adminGetCategories = getCategories;
@@ -94,6 +105,7 @@ const adminCreateCategory = async (request, reply) => {
 
   const category = await Category.create(categoryData);
   const normalized = normalizeCategory(category, 0);
+  await cache.invalidate('categories');
   await requestStorefrontRebuild(request.log);
 
   reply.status(201).send({
@@ -136,6 +148,7 @@ const adminUpdateCategory = async (request, reply) => {
 
   Object.assign(category, updateData);
   await category.save();
+  await cache.invalidate('categories');
   await requestStorefrontRebuild(request.log);
 
   const normalized = normalizeCategory(category, 0);
@@ -163,6 +176,7 @@ const adminDeleteCategory = async (request, reply) => {
 
   if (category.image?.publicId) await deleteImage(category.image.publicId);
   await category.deleteOne();
+  await cache.invalidate('categories');
   await requestStorefrontRebuild(request.log);
 
   reply.send({ success: true, message: 'Category deleted successfully' });

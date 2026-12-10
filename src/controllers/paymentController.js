@@ -7,7 +7,10 @@ const Product = require('../models/Product');
 const Cart = require('../models/Cart');
 const InventoryTransaction = require('../models/InventoryTransaction');
 const CustomError = require('../utils/CustomError');
+const IdempotencyKey = require('../models/IdempotencyKey');
+const cache = require('../utils/cache');
 const socketService = require('../services/socketService');
+const { enqueueJob } = require('../services/jobQueue');
 const { sendOrderConfirmedEmail, sendAdminNewOrderEmail } = require('../services/notificationService');
 const { resolveAppUrl } = require('../utils/origin');
 const { getAccessSecret } = require('../utils/token');
@@ -165,13 +168,18 @@ const adminMarkOrderPaid = async (request, reply) => {
   });
 
   try {
-    await Promise.race([
-      Promise.allSettled([
-        sendOrderConfirmedEmail(order),
-        sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
-      ]),
-      new Promise((resolve) => setTimeout(resolve, 4000))
-    ]);
+    await enqueueJob(
+      'ORDER_CONFIRMATION_EMAILS',
+      { orderId: String(order._id), adminOptions: { event: 'PAYMENT_RECEIVED' } },
+      {
+        timeoutMs: 2500,
+        fallback: () =>
+          Promise.allSettled([
+            sendOrderConfirmedEmail(order),
+            sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
+          ])
+      }
+    );
   } catch (err) {
     console.error('[Payment Confirmation Email Error]:', err);
   }
@@ -503,6 +511,7 @@ const cancelOrderPayment = async (request, reply) => {
         }
       }
     }
+    await cache.invalidate('catalogue');
   } catch (restockErr) {
     console.error('[Inventory Restock Error]:', restockErr);
   }
@@ -574,13 +583,18 @@ const handlePaymentSuccess = async (session) => {
   });
 
   try {
-    await Promise.race([
-      Promise.allSettled([
-        sendOrderConfirmedEmail(order),
-        sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
-      ]),
-      new Promise((resolve) => setTimeout(resolve, 4000))
-    ]);
+    await enqueueJob(
+      'ORDER_CONFIRMATION_EMAILS',
+      { orderId: String(order._id), adminOptions: { event: 'PAYMENT_RECEIVED' } },
+      {
+        timeoutMs: 2500,
+        fallback: () =>
+          Promise.allSettled([
+            sendOrderConfirmedEmail(order),
+            sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
+          ])
+      }
+    );
   } catch (err) {
     console.error('[Payment Confirmation Email Error]:', err);
   }
@@ -644,6 +658,7 @@ const handlePaymentFailure = async (session, reason) => {
         }
       }
     }
+    await cache.invalidate('catalogue');
   } catch {}
 
   await OrderStatusHistory.create({
@@ -725,6 +740,30 @@ const handleWebhook = async (request, reply) => {
     return reply.status(400).send({ success: false, error: `Invalid webhook signature: ${err.message}` });
   }
 
+  // Idempotent Stripe webhook deduplication across retries
+  let claimedEvent = null;
+  if (event?.id) {
+    try {
+      claimedEvent = await IdempotencyKey.findOneAndUpdate(
+        { scope: 'stripe-webhook', key: String(event.id) },
+        {
+          $setOnInsert: {
+            scope: 'stripe-webhook',
+            key: String(event.id),
+            status: 'IN_PROGRESS',
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+          }
+        },
+        { upsert: true, returnDocument: 'before' }
+      );
+      if (claimedEvent) {
+        return reply.send({ success: true, received: true, deduplicated: true });
+      }
+    } catch {
+      // Fail-open so downstream order idempotency still handles it
+    }
+  }
+
   try {
     switch (event.type) {
       case 'checkout.session.completed':
@@ -765,8 +804,18 @@ const handleWebhook = async (request, reply) => {
         break;
     }
 
+    if (event?.id) {
+      await IdempotencyKey.updateOne(
+        { scope: 'stripe-webhook', key: String(event.id) },
+        { $set: { status: 'COMPLETED', statusCode: 200 } }
+      ).catch(() => {});
+    }
+
     return reply.send({ success: true, received: true });
   } catch (err) {
+    if (event?.id && !claimedEvent) {
+      await IdempotencyKey.deleteOne({ scope: 'stripe-webhook', key: String(event.id) }).catch(() => {});
+    }
     console.error('[Stripe Webhook Processing Error]:', err);
     return reply.status(500).send({ success: false, error: 'Internal processing error' });
   }

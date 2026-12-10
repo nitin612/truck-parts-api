@@ -9,7 +9,8 @@ const calculateOrderTotals = ({
   shippingMethod = 'STANDARD',
   destinationState = '',
   tradeDiscountPercent = 0,
-  siteSettings = null
+  siteSettings = null,
+  customShippingFee = null
 }) => {
   let subtotal = 0;
   let totalWeightKg = 0;
@@ -64,8 +65,11 @@ const calculateOrderTotals = ({
 
   let shippingFee = 0;
   const normMethod = String(shippingMethod || '').toLowerCase();
+  const hasOverride = customShippingFee !== null && customShippingFee !== undefined && Number.isFinite(Number(customShippingFee)) && Number(customShippingFee) >= 0;
   if (normMethod.includes('click') || normMethod.includes('collect') || normMethod.includes('pickup')) {
     shippingFee = 0;
+  } else if (hasOverride) {
+    shippingFee = Number(customShippingFee);
   } else if (normMethod.includes('express')) {
     shippingFee = expressFee;
   } else {

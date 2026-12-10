@@ -1,15 +1,20 @@
 const SiteSetting = require('../models/SiteSetting');
+const cache = require('../utils/cache');
 
 const getSettings = async (request, reply) => {
-  let settings = await SiteSetting.findOne();
-  if (!settings) {
-    settings = await SiteSetting.create({});
-  }
-  reply.send({
-    success: true,
-    settings,
-    data: { settings }
+  const payload = await cache.wrap('settings', 'site', 300, async () => {
+    let settings = await SiteSetting.findOne().lean();
+    if (!settings) {
+      const created = await SiteSetting.create({});
+      settings = created.toObject();
+    }
+    return {
+      success: true,
+      settings,
+      data: { settings }
+    };
   });
+  reply.send(payload);
 };
 
 const updateSettings = async (request, reply) => {
@@ -26,6 +31,7 @@ const updateSettings = async (request, reply) => {
     Object.assign(settings, updateData);
     await settings.save();
   }
+  await cache.invalidate('settings');
   reply.send({
     success: true,
     message: 'Settings updated successfully',
@@ -47,9 +53,10 @@ const resetSettings = async (request, reply) => {
     standardFee: 18,
     expressFee: 39,
     abn: 'ABN 47 670 781 254',
-    announcement: 'Standard road freight $18 flat rate Australia wide | Order by 2pm for same-day dispatch',
+    announcement: 'Shipped Australia-wide from Campbellfield VIC, with live freight rates at checkout.',
     showAnnouncement: true
   });
+  await cache.invalidate('settings');
   reply.send({
     success: true,
     message: 'Settings reset to factory defaults',

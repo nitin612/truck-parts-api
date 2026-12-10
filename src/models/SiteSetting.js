@@ -14,9 +14,9 @@ const siteSettingSchema = new mongoose.Schema({
   expressFee: { type: Number, default: 39 },
   abn: { type: String, default: 'ABN 47 670 781 254' },
   acn: { type: String, default: '670 781 254' },
-  announcement: { type: String, default: 'Order by 2pm for same day dispatch from Campbellfield.' },
+  announcement: { type: String, default: 'Shipped Australia-wide from Campbellfield VIC, with live freight rates at checkout.' },
   showAnnouncement: { type: Boolean, default: true },
-  promise: { type: String, default: 'Order by 2pm for same day dispatch from Campbellfield.' },
+  promise: { type: String, default: 'Shipped Australia-wide from Campbellfield VIC, with live freight rates at checkout.' },
   faqs: [{
     q: String,
     a: String

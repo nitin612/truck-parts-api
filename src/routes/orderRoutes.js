@@ -30,6 +30,10 @@ async function adminOrderRoutes(fastify, options) {
   fastify.get('/:id', { preHandler: staffAuth }, orderController.adminGetOrderDetail);
   fastify.get('/:id/invoice', { preHandler: staffAuth }, orderController.getOrderInvoice);
   fastify.patch('/:id/status', { preHandler: staffAuth }, orderController.updateOrderStatusByRef);
+  fastify.post('/:id/transdirect/quotes', { preHandler: staffAuth }, orderController.adminGetTransdirectQuotes);
+  fastify.post('/:id/transdirect/book', { preHandler: staffAuth }, orderController.adminBookTransdirectOrder);
+  fastify.post('/:id/transdirect/refresh', { preHandler: staffAuth }, orderController.adminRefreshTransdirectOrder);
+  fastify.get('/:id/transdirect/label', { preHandler: staffAuth }, orderController.adminGetTransdirectLabel);
 }
 
 module.exports = {

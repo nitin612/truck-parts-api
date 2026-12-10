@@ -1,16 +1,24 @@
+const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Order = require('../models/Order');
 const Cart = require('../models/Cart');
 const Address = require('../models/Address');
 const Product = require('../models/Product');
 const Coupon = require('../models/Coupon');
+const { findUsableCoupon } = require('../services/couponService');
 const SiteSetting = require('../models/SiteSetting');
 const OrderStatusHistory = require('../models/OrderStatusHistory');
 const InventoryTransaction = require('../models/InventoryTransaction');
+const IdempotencyKey = require('../models/IdempotencyKey');
 const CustomError = require('../utils/CustomError');
+const cache = require('../utils/cache');
 const socketService = require('../services/socketService');
+const { enqueueJob } = require('../services/jobQueue');
 const { calculateOrderTotals } = require('../utils/pricing');
 const { stripSupplierCodes } = require('../utils/supplierCodes');
 const escapeRegExp = require('../utils/escapeRegExp');
+const transdirectService = require('../services/transdirectService');
+const { resolveOrderCheckoutShipping } = require('../services/shippingService');
 const {
   sendOrderPlacedEmail,
   sendOrderConfirmedEmail,
@@ -57,7 +65,8 @@ const normalizeOrder = (o) => {
     state: addr.state || 'VIC',
     postcode: addr.postalCode || addr.postcode || '3061',
     postalCode: addr.postalCode || addr.postcode || '3061',
-    notes: addr.deliveryInstructions || obj.customerNotes || ''
+    notes: addr.deliveryInstructions || obj.customerNotes || '',
+    hasForkliftOnSite: Boolean(addr.hasForkliftOnSite)
   };
 
   const grand = obj.pricing?.grandTotal ?? obj.total ?? 0;
@@ -83,8 +92,16 @@ const normalizeOrder = (o) => {
     shipping: obj.shipping?.shippingMethod || 'Standard road',
     // `shipping` is flattened to its method label above, so surface the courier details alongside it
     trackingNumber: obj.shipping?.trackingNumber || '',
+    consignmentId: obj.shipping?.consignmentId || '',
     carrier: obj.shipping?.carrier || '',
     trackingUrl: obj.shipping?.trackingUrl || '',
+    transdirectBookingId: obj.shipping?.transdirectBookingId || '',
+    transdirectCourier: obj.shipping?.transdirectCourier || '',
+    transdirectService: obj.shipping?.transdirectService || '',
+    transdirectQuotedTotal: obj.shipping?.transdirectQuotedTotal ?? null,
+    transdirectPickupDate: obj.shipping?.transdirectPickupDate || '',
+    transdirectStatus: obj.shipping?.transdirectStatus || '',
+    transdirectBookedAt: obj.shipping?.transdirectBookedAt || null,
     items,
     lines: items,
     address: normalizedAddr,
@@ -119,6 +136,37 @@ const lookup = (table, value) => {
 };
 const clean = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 
+const runTransactionalWrite = async (fn) => {
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    let result;
+    await session.withTransaction(async () => {
+      result = await fn(session);
+    });
+    return result;
+  } catch (err) {
+    // The driver wraps the standalone-mongod error (code 20) inside a "does not support
+    // retryable writes" error, so check the wrapped original as well as the outer error.
+    const original = err?.originalError || err?.errorResponse?.originalError || null;
+    const msg = `${err?.message || ''} ${original?.message || ''}`;
+    const isStandaloneUnsupported =
+      err?.code === 20 ||
+      original?.code === 20 ||
+      err?.codeName === 'IllegalOperation' ||
+      original?.codeName === 'IllegalOperation' ||
+      /Transaction numbers are only allowed on a replica set|replica set member or mongos|does not support retryable writes/i.test(msg);
+    if (isStandaloneUnsupported) {
+      return fn(null);
+    }
+    throw err;
+  } finally {
+    if (session) {
+      await session.endSession().catch(() => {});
+    }
+  }
+};
+
 const createOrder = async (request, reply) => {
   const user = request.user && !['SUPER_ADMIN', 'ADMIN', 'SALES_REP', 'WAREHOUSE_MANAGER'].includes(request.user.role)
     ? request.user
@@ -130,348 +178,452 @@ const createOrder = async (request, reply) => {
   const shippingMethod = lookup(SHIPPING_METHODS, body.shippingMethod || body.shipping) || 'Standard road';
   const isPickup = shippingMethod === 'Click and Collect VIC';
 
-  // 1. Lines: every one must be a real, published, priced part. Prices and names always come
-  //    from the catalogue; nothing the browser says about money is used.
-  let rawItems = Array.isArray(body.items) ? body.items : [];
-  if (rawItems.length === 0 && userId) {
-    const cart = await Cart.findOne({ user: userId });
-    rawItems = (cart?.items || []).map((item) => ({ productId: item.product, quantity: item.quantity }));
-  }
-  if (rawItems.length === 0) throw new CustomError('Your cart is empty', 400, 'EMPTY_CART');
-  if (rawItems.length > MAX_LINES) throw new CustomError(`An order can hold up to ${MAX_LINES} lines.`, 400, 'TOO_MANY_LINES');
+  // 0. Idempotency check: prevent duplicate orders on double-clicks or mobile retries
+  const rawIdemKey = clean(request.headers['idempotency-key'] || body.idempotencyKey, 128);
+  const idemScope = userId ? `order:u:${userId}` : 'order:guest';
+  const idemHash = rawIdemKey
+    ? crypto.createHash('sha256').update(JSON.stringify({
+      userId: userId ? String(userId) : null,
+      items: body.items || [],
+      shippingMethod,
+      payment: body.paymentMethod || body.payment || '',
+      promoCode: body.promoCode || body.couponCode || ''
+    })).digest('hex')
+    : '';
+  let idemClaimed = false;
 
-  const lines = new Map();
-  for (const raw of rawItems) {
-    const qty = Number(raw?.quantity ?? raw?.qty ?? 1);
-    if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
-      throw new CustomError(`Quantity must be a whole number between 1 and ${MAX_QTY}.`, 400, 'INVALID_QUANTITY');
-    }
+  if (rawIdemKey) {
+    try {
+      const existing = await IdempotencyKey.findOneAndUpdate(
+        { scope: idemScope, key: rawIdemKey },
+        {
+          $setOnInsert: {
+            scope: idemScope,
+            key: rawIdemKey,
+            requestHash: idemHash,
+            status: 'IN_PROGRESS',
+            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+          }
+        },
+        { upsert: true, returnDocument: 'before' }
+      ).lean();
 
-    const sku = clean(raw?.sku, 60).toUpperCase();
-    const productId = clean(raw?.productId, 24);
-    let product = null;
-    if (OBJECT_ID_RX.test(productId)) product = await Product.findById(productId);
-    else if (sku) product = await Product.findOne({ sku });
-
-    if (!product) {
-      throw new CustomError(`Part ${sku || 'in your cart'} is no longer in the catalogue. Remove it and try again.`, 400, 'PRODUCT_NOT_FOUND');
-    }
-    const isTailLift = product.categorySlug === 'tail-lifts' || (product.sku && /^ATP-TL/i.test(product.sku));
-    if (isTailLift) {
-      throw new CustomError(`${product.name} is a tail lift product and cannot be ordered directly. Please submit a quotation enquiry first.`, 400, 'TAIL_LIFT_ENQUIRY_REQUIRED');
-    }
-    if (product.status !== 'PUBLISHED' || product.isBuyable === false) {
-      throw new CustomError(`${product.name} is not available to order online right now.`, 400, 'PRODUCT_UNAVAILABLE');
-    }
-    const unitPrice = Number(product.pricing?.sellingPrice);
-    if (product.pricing?.isPOA || !(unitPrice > 0)) {
-      throw new CustomError(`${product.name} is priced on enquiry. Send an enquiry and we will quote it.`, 400, 'POA_PRODUCT');
-    }
-
-    const key = String(product._id);
-    const existing = lines.get(key);
-    const quantity = (existing?.quantity || 0) + qty;
-    if (quantity > MAX_QTY) {
-      throw new CustomError(`Quantity must be a whole number between 1 and ${MAX_QTY}.`, 400, 'INVALID_QUANTITY');
-    }
-    if (product.inventory?.trackInventory && product.inventory.stock < quantity) {
-      throw new CustomError(`Only ${Math.max(0, product.inventory.stock)} of ${product.name} left in stock.`, 400, 'INSUFFICIENT_STOCK');
-    }
-
-    lines.set(key, {
-      product: product._id,
-      name: stripSupplierCodes(product.name, [product.oem, product.oemPartNumber, ...(product.alternatePartNumbers || [])]),
-      sku: product.sku,
-      brandName: product.brandName,
-      image: product.images?.[0]?.url || '',
-      quantity,
-      unitPrice,
-      coreDeposit: product.coreDeposit?.required ? (product.coreDeposit.amount || 0) : 0,
-      weightKg: product.dimensions?.weightKg || 1.0,
-      total: Math.round(unitPrice * quantity * 100) / 100
-    });
-  }
-  const verifiedItems = [...lines.values()];
-
-  // 2. Who it is for and where it goes
-  let rawAddr = body.address || body.shippingAddress || null;
-  if (!rawAddr && body.addressId && userId && OBJECT_ID_RX.test(String(body.addressId))) {
-    rawAddr = await Address.findOne({ _id: body.addressId, user: userId }).lean();
-  }
-  rawAddr = rawAddr && typeof rawAddr === 'object' ? rawAddr : {};
-
-  const shippingAddress = {
-    companyName: clean(rawAddr.company || rawAddr.companyName || user?.companyName, 120),
-    fullName: clean(rawAddr.name || rawAddr.fullName || (user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() : ''), 80),
-    phone: clean(rawAddr.phone || user?.phone, 20),
-    email: clean(rawAddr.email || user?.email, 120).toLowerCase(),
-    addressLine1: clean(rawAddr.address || rawAddr.addressLine1 || rawAddr.street || rawAddr.line1, 120),
-    addressLine2: clean(rawAddr.addressLine2 || rawAddr.line2, 120),
-    suburbOrCity: clean(rawAddr.suburb || rawAddr.suburbOrCity || rawAddr.city, 60),
-    state: clean(rawAddr.state, 3).toUpperCase(),
-    postalCode: clean(rawAddr.postcode || rawAddr.postalCode || rawAddr.zip, 4),
-    country: 'Australia',
-    deliveryInstructions: clean(rawAddr.notes || rawAddr.deliveryInstructions, 300),
-    hasForkliftOnSite: Boolean(rawAddr.hasForkliftOnSite)
-  };
-
-  const missing = [];
-  if (!shippingAddress.fullName) missing.push('name');
-  if (!EMAIL_RX.test(shippingAddress.email)) missing.push('email');
-  if (shippingAddress.phone.replace(/\D/g, '').length < 8) missing.push('phone');
-  if (isPickup) {
-    if (!shippingAddress.addressLine1) {
-      Object.assign(shippingAddress, { addressLine1: 'Click and Collect', suburbOrCity: 'Campbellfield', state: 'VIC', postalCode: '3061' });
-    }
-  } else {
-    if (!shippingAddress.addressLine1) missing.push('street address');
-    if (!shippingAddress.suburbOrCity) missing.push('suburb');
-    if (!shippingAddress.state) missing.push('state');
-    if (!/^\d{4}$/.test(shippingAddress.postalCode)) missing.push('postcode');
-  }
-  if (missing.length) {
-    throw new CustomError(`Please check your ${missing.join(', ')}.`, 400, 'INVALID_ADDRESS');
-  }
-
-  // 3. Promo code: must be live today, not just flagged active
-  const targetCode = clean(body.promoCode || body.couponCode, 32).toUpperCase();
-  let coupon = null;
-  if (targetCode) {
-    const now = new Date();
-    coupon = await Coupon.findOne({ code: targetCode, isActive: true, startDate: { $lte: now }, endDate: { $gte: now } });
-    if (!coupon || (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit)) {
-      throw new CustomError(`Promo code ${targetCode} is not valid any more.`, 400, 'INVALID_COUPON');
+      if (existing) {
+        if (existing.requestHash && existing.requestHash !== idemHash) {
+          throw new CustomError('Idempotency-Key was already used for a different order payload.', 409, 'IDEMPOTENCY_KEY_REUSED');
+        }
+        if (existing.status === 'COMPLETED' && existing.responseBody) {
+          return reply.code(existing.statusCode || 201).send(existing.responseBody);
+        }
+        throw new CustomError('Your order is already being processed. Please wait a moment.', 409, 'ORDER_IN_PROGRESS');
+      }
+      idemClaimed = true;
+    } catch (idemErr) {
+      if (idemErr instanceof CustomError) throw idemErr;
+      if (idemErr?.code === 11000) {
+        throw new CustomError('Your order is already being processed. Please wait a moment.', 409, 'ORDER_IN_PROGRESS');
+      }
     }
   }
 
-  // 4. Server-side totals. Freight comes from Site Settings, never from the request.
-  const siteSettings = await SiteSetting.findOne();
-  const tradeDiscountPercent = user?.isTradeApproved ? (user.tradeDiscountPercent || 0) : 0;
-  const pricingTotals = calculateOrderTotals({
-    items: verifiedItems,
-    coupon,
-    shippingMethod,
-    destinationState: shippingAddress.state,
-    tradeDiscountPercent,
-    siteSettings
-  });
-  if (coupon && coupon.minimumOrderValue && pricingTotals.couponDiscountAmount === 0) {
-    throw new CustomError(`Promo code ${targetCode} needs an order of $${coupon.minimumOrderValue} or more.`, 400, 'MIN_ORDER_UNMET');
-  }
-
-  // 5. Payment. Nothing is ever recorded as paid here: bank transfers and pickups are confirmed
-  //    by staff, cards by the gateway webhook.
-  const paymentMethod = lookup(PAYMENT_METHODS, body.paymentMethod || body.payment || 'Bank transfer');
-  if (!paymentMethod) {
-    throw new CustomError('That payment method is not available. Please choose another.', 400, 'PAYMENT_METHOD_UNAVAILABLE');
-  }
-  if (paymentMethod === 'Card' && !process.env.STRIPE_SECRET_KEY) {
-    throw new CustomError('Card payments are not switched on yet. Please choose bank transfer or pay on pickup.', 400, 'CARD_UNAVAILABLE');
-  }
-  if (paymentMethod === 'Pay on pickup' && !isPickup) {
-    throw new CustomError('Pay on pickup is only available with Click and Collect.', 400, 'PAYMENT_METHOD_UNAVAILABLE');
-  }
-
-  let paymentStatus = 'PENDING';
-  let initialOrderStatus = 'Pending payment';
-  if (paymentMethod === '30 day fleet terms') {
-    if (!user?.isTradeApproved) {
-      throw new CustomError('30 day terms are for approved trade accounts. Log in to your trade account or choose another payment method.', 403, 'TRADE_CREDIT_UNAPPROVED');
-    }
-    const newBalance = (user.creditBalance || 0) + pricingTotals.grandTotal;
-    if (user.creditLimit > 0 && newBalance > user.creditLimit) {
-      throw new CustomError('This order is over your available trade credit. Call us to arrange payment.', 400, 'CREDIT_LIMIT_EXCEEDED');
-    }
-    paymentStatus = 'AUTHORIZED';
-    initialOrderStatus = 'Confirmed';
-  }
-
-  // 5b. Reserve stock and coupon usage atomically before the order exists, so two shoppers can't both buy the
-  // last unit or push a coupon past its limit. Anything reserved is released if a later step fails.
-  const reservedStock = [];
-  let couponReserved = false;
-  const releaseReservations = async () => {
-    for (const r of reservedStock) {
-      await Product.updateOne({ _id: r.product }, { $inc: { 'inventory.stock': r.quantity } }).catch(() => {});
-    }
-    reservedStock.length = 0;
-    if (couponReserved) {
-      await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: -1 } }).catch(() => {});
-      couponReserved = false;
-    }
-  };
-  for (const item of verifiedItems) {
-    const reserved = await Product.findOneAndUpdate(
-      { _id: item.product, 'inventory.trackInventory': true, 'inventory.stock': { $gte: item.quantity } },
-      { $inc: { 'inventory.stock': -item.quantity } },
-      { returnDocument: 'after', projection: { 'inventory.stock': 1 } }
-    );
-    if (reserved) {
-      reservedStock.push({ product: item.product, quantity: item.quantity, newStock: reserved.inventory.stock });
-    } else if (await Product.exists({ _id: item.product, 'inventory.trackInventory': true })) {
-      await releaseReservations();
-      throw new CustomError(`${item.name || item.sku} just sold out. Please update your cart and try again.`, 400, 'INSUFFICIENT_STOCK');
-    }
-  }
-  if (coupon) {
-    const claimed = await Coupon.updateOne(
-      {
-        _id: coupon._id,
-        $or: [{ usageLimit: null }, { usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
-      },
-      { $inc: { usedCount: 1 } }
-    );
-    if (!claimed.modifiedCount) {
-      await releaseReservations();
-      throw new CustomError(`Promo code ${targetCode} is not valid any more.`, 400, 'INVALID_COUPON');
-    }
-    couponReserved = true;
-  }
-
-  // 6. Create Order in Database
-  const orderNumber = generateOrderNumber();
-  let order;
   try {
-    order = await Order.create({
-      orderNumber,
-      user: userId,
-      isGuest,
-      guestEmail: shippingAddress.email,
+    // 1. Lines: batch-fetch all requested products in a single DB query instead of N serial queries
+    let rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0 && userId) {
+      const cart = await Cart.findOne({ user: userId }).lean();
+      rawItems = (cart?.items || []).map((item) => ({ productId: item.product, quantity: item.quantity }));
+    }
+    if (rawItems.length === 0) throw new CustomError('Your cart is empty', 400, 'EMPTY_CART');
+    if (rawItems.length > MAX_LINES) throw new CustomError(`An order can hold up to ${MAX_LINES} lines.`, 400, 'TOO_MANY_LINES');
+
+    const objectIds = [];
+    const skus = [];
+    for (const raw of rawItems) {
+      const sku = clean(raw?.sku, 60).toUpperCase();
+      const productId = clean(raw?.productId, 24);
+      if (OBJECT_ID_RX.test(productId)) objectIds.push(productId);
+      else if (sku) skus.push(sku);
+    }
+
+    const orClauses = [];
+    if (objectIds.length) orClauses.push({ _id: { $in: objectIds } });
+    if (skus.length) orClauses.push({ sku: { $in: skus } });
+
+    const fetchedProducts = orClauses.length ? await Product.find({ $or: orClauses }).lean() : [];
+    const byId = new Map(fetchedProducts.map((p) => [String(p._id), p]));
+    const bySku = new Map(fetchedProducts.map((p) => [String(p.sku || '').toUpperCase(), p]));
+
+    const lines = new Map();
+    for (const raw of rawItems) {
+      const qty = Number(raw?.quantity ?? raw?.qty ?? 1);
+      if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
+        throw new CustomError(`Quantity must be a whole number between 1 and ${MAX_QTY}.`, 400, 'INVALID_QUANTITY');
+      }
+
+      const sku = clean(raw?.sku, 60).toUpperCase();
+      const productId = clean(raw?.productId, 24);
+      const product = (OBJECT_ID_RX.test(productId) ? byId.get(productId) : null) || (sku ? bySku.get(sku) : null);
+
+      if (!product) {
+        throw new CustomError(`Part ${sku || 'in your cart'} is no longer in the catalogue. Remove it and try again.`, 400, 'PRODUCT_NOT_FOUND');
+      }
+      const isTailLift = product.categorySlug === 'tail-lifts' || (product.sku && /^ATP-TL/i.test(product.sku));
+      if (isTailLift) {
+        throw new CustomError(`${product.name} is a tail lift product and cannot be ordered directly. Please submit a quotation enquiry first.`, 400, 'TAIL_LIFT_ENQUIRY_REQUIRED');
+      }
+      if (product.status !== 'PUBLISHED' || product.isBuyable === false) {
+        throw new CustomError(`${product.name} is not available to order online right now.`, 400, 'PRODUCT_UNAVAILABLE');
+      }
+      const unitPrice = Number(product.pricing?.sellingPrice);
+      if (product.pricing?.isPOA || !(unitPrice > 0)) {
+        throw new CustomError(`${product.name} is priced on enquiry. Send an enquiry and we will quote it.`, 400, 'POA_PRODUCT');
+      }
+
+      const key = String(product._id);
+      const existing = lines.get(key);
+      const quantity = (existing?.quantity || 0) + qty;
+      if (quantity > MAX_QTY) {
+        throw new CustomError(`Quantity must be a whole number between 1 and ${MAX_QTY}.`, 400, 'INVALID_QUANTITY');
+      }
+      if (product.inventory?.trackInventory && product.inventory.stock < quantity) {
+        throw new CustomError(`Only ${Math.max(0, product.inventory.stock)} of ${product.name} left in stock.`, 400, 'INSUFFICIENT_STOCK');
+      }
+
+      lines.set(key, {
+        product: product._id,
+        name: stripSupplierCodes(product.name, [product.oem, product.oemPartNumber, ...(product.alternatePartNumbers || [])]),
+        sku: product.sku,
+        brandName: product.brandName,
+        image: product.images?.[0]?.url || '',
+        quantity,
+        unitPrice,
+        coreDeposit: product.coreDeposit?.required ? (product.coreDeposit.amount || 0) : 0,
+        weightKg: product.dimensions?.weightKg || 1.0,
+        lengthCm: product.dimensions?.lengthCm || 0,
+        widthCm: product.dimensions?.widthCm || 0,
+        heightCm: product.dimensions?.heightCm || 0,
+        shippingClass: product.shippingClass || 'PARCEL',
+        total: Math.round(unitPrice * quantity * 100) / 100
+      });
+    }
+    const verifiedItems = [...lines.values()];
+
+    // 2. Who it is for and where it goes
+    let rawAddr = body.address || body.shippingAddress || null;
+    if (!rawAddr && body.addressId && userId && OBJECT_ID_RX.test(String(body.addressId))) {
+      rawAddr = await Address.findOne({ _id: body.addressId, user: userId }).lean();
+    }
+    rawAddr = rawAddr && typeof rawAddr === 'object' ? rawAddr : {};
+
+    const shippingAddress = {
+      companyName: clean(rawAddr.company || rawAddr.companyName || user?.companyName, 120),
+      fullName: clean(rawAddr.name || rawAddr.fullName || (user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() : ''), 80),
+      phone: clean(rawAddr.phone || user?.phone, 20),
+      email: clean(rawAddr.email || user?.email, 120).toLowerCase(),
+      addressLine1: clean(rawAddr.address || rawAddr.addressLine1 || rawAddr.street || rawAddr.line1, 120),
+      addressLine2: clean(rawAddr.addressLine2 || rawAddr.line2, 120),
+      suburbOrCity: clean(rawAddr.suburb || rawAddr.suburbOrCity || rawAddr.city, 60),
+      state: clean(rawAddr.state, 3).toUpperCase(),
+      postalCode: clean(rawAddr.postcode || rawAddr.postalCode || rawAddr.zip, 4),
+      country: 'Australia',
+      deliveryInstructions: clean(rawAddr.notes || rawAddr.deliveryInstructions, 300),
+      hasForkliftOnSite: Boolean(rawAddr.hasForkliftOnSite)
+    };
+
+    const missing = [];
+    if (!shippingAddress.fullName) missing.push('name');
+    if (!EMAIL_RX.test(shippingAddress.email)) missing.push('email');
+    if (shippingAddress.phone.replace(/\D/g, '').length < 8) missing.push('phone');
+    if (isPickup) {
+      if (!shippingAddress.addressLine1) {
+        Object.assign(shippingAddress, { addressLine1: 'Click and Collect', suburbOrCity: 'Campbellfield', state: 'VIC', postalCode: '3061' });
+      }
+    } else {
+      if (!shippingAddress.addressLine1) missing.push('street address');
+      if (!shippingAddress.suburbOrCity) missing.push('suburb');
+      if (!shippingAddress.state) missing.push('state');
+      if (!/^\d{4}$/.test(shippingAddress.postalCode)) missing.push('postcode');
+    }
+    if (missing.length) {
+      throw new CustomError(`Please check your ${missing.join(', ')}.`, 400, 'INVALID_ADDRESS');
+    }
+
+    // 3. Promo code & 4. Site Settings fetched concurrently
+    const targetCode = clean(body.promoCode || body.couponCode, 32).toUpperCase();
+    const [coupon, siteSettings] = await Promise.all([
+      targetCode ? findUsableCoupon(targetCode) : Promise.resolve(null),
+      SiteSetting.findOne().lean()
+    ]);
+
+    if (targetCode && (!coupon || (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit))) {
+      throw new CustomError(`Promo code ${targetCode} is not valid any more.`, 400, 'INVALID_COUPON');
+    }
+
+    const tradeDiscountPercent = user?.isTradeApproved ? (user.tradeDiscountPercent || 0) : 0;
+    const resolvedFreight = await resolveOrderCheckoutShipping({
       items: verifiedItems,
       shippingAddress,
-      pricing: pricingTotals,
-      coupon: coupon ? coupon._id : undefined,
-      payment: {
-        method: paymentMethod,
-        status: paymentStatus,
-        purchaseOrderNumber: clean(body.purchaseOrderNumber, 60) || undefined
-      },
-      shipping: {
-        shippingMethod,
-        status: 'PROCESSING'
-      },
-      orderStatus: initialOrderStatus,
-      customerNotes: clean(body.customerNotes, 500) || shippingAddress.deliveryInstructions
+      shippingMethod,
+      transdirectBookingId: clean(body.transdirectBookingId, 40),
+      transdirectCourier: clean(body.transdirectCourier, 60),
+      siteSettings
     });
-  } catch (createErr) {
-    await releaseReservations();
-    throw createErr;
-  }
+    const pricingTotals = calculateOrderTotals({
+      items: verifiedItems,
+      coupon,
+      shippingMethod,
+      destinationState: shippingAddress.state,
+      tradeDiscountPercent,
+      siteSettings,
+      customShippingFee: resolvedFreight.shippingFee
+    });
+    if (coupon && coupon.minimumOrderValue && pricingTotals.couponDiscountAmount === 0) {
+      throw new CustomError(`Promo code ${targetCode} needs an order of $${coupon.minimumOrderValue} or more.`, 400, 'MIN_ORDER_UNMET');
+    }
 
-  // Automatically save address to user's profile and default addresses
-  if (userId && shippingAddress && shippingAddress.addressLine1 && shippingAddress.addressLine1 !== 'Click and Collect') {
-    try {
-      const Address = require('../models/Address');
-      const existingAddress = await Address.findOne({
-        user: userId,
-        addressLine1: shippingAddress.addressLine1,
-        postalCode: shippingAddress.postalCode
-      });
-      if (!existingAddress) {
-        await Address.updateMany({ user: userId }, { isDefault: false });
-        await Address.create({
+    // 5. Payment checks
+    const paymentMethod = lookup(PAYMENT_METHODS, body.paymentMethod || body.payment || 'Bank transfer');
+    if (!paymentMethod) {
+      throw new CustomError('That payment method is not available. Please choose another.', 400, 'PAYMENT_METHOD_UNAVAILABLE');
+    }
+    if (paymentMethod === 'Card' && !process.env.STRIPE_SECRET_KEY) {
+      throw new CustomError('Card payments are not switched on yet. Please choose bank transfer or pay on pickup.', 400, 'CARD_UNAVAILABLE');
+    }
+    if (paymentMethod === 'Pay on pickup' && !isPickup) {
+      throw new CustomError('Pay on pickup is only available with Click and Collect.', 400, 'PAYMENT_METHOD_UNAVAILABLE');
+    }
+
+    let paymentStatus = 'PENDING';
+    let initialOrderStatus = 'Pending payment';
+    if (paymentMethod === '30 day fleet terms') {
+      if (!user?.isTradeApproved) {
+        throw new CustomError('30 day terms are for approved trade accounts. Log in to your trade account or choose another payment method.', 403, 'TRADE_CREDIT_UNAPPROVED');
+      }
+      const newBalance = (user.creditBalance || 0) + pricingTotals.grandTotal;
+      if (user.creditLimit > 0 && newBalance > user.creditLimit) {
+        throw new CustomError('This order is over your available trade credit. Call us to arrange payment.', 400, 'CREDIT_LIMIT_EXCEEDED');
+      }
+      paymentStatus = 'AUTHORIZED';
+      initialOrderStatus = 'Confirmed';
+    }
+
+    // 5b-8. Atomic stock/coupon reservation + Order + Credit + Batched Inventory Log + History inside MongoDB ACID transaction
+    // (automatically falls back to atomic conditional updates + compensating release if running standalone mongod)
+    const orderNumber = generateOrderNumber();
+    const { order, reservedStock } = await runTransactionalWrite(async (session) => {
+      const opts = session ? { session } : {};
+      const reservedList = [];
+      let couponClaimed = false;
+
+      const rollbackStandalone = async () => {
+        if (session) return; // MongoDB session aborts automatically
+        for (const r of reservedList) {
+          await Product.updateOne({ _id: r.product }, { $inc: { 'inventory.stock': r.quantity } }).catch(() => {});
+        }
+        reservedList.length = 0;
+        if (couponClaimed) {
+          await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: -1 } }).catch(() => {});
+          couponClaimed = false;
+        }
+      };
+
+      try {
+        for (const item of verifiedItems) {
+          const reserved = await Product.findOneAndUpdate(
+            { _id: item.product, 'inventory.trackInventory': true, 'inventory.stock': { $gte: item.quantity } },
+            { $inc: { 'inventory.stock': -item.quantity } },
+            { returnDocument: 'after', projection: { 'inventory.stock': 1 }, ...opts }
+          );
+          if (reserved) {
+            reservedList.push({ product: item.product, quantity: item.quantity, newStock: reserved.inventory.stock });
+          } else if (await Product.exists({ _id: item.product, 'inventory.trackInventory': true })) {
+            throw new CustomError(`${item.name || item.sku} just sold out. Please update your cart and try again.`, 400, 'INSUFFICIENT_STOCK');
+          }
+        }
+
+        if (coupon) {
+          const claimed = await Coupon.updateOne(
+            {
+              _id: coupon._id,
+              $or: [{ usageLimit: null }, { usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+            },
+            { $inc: { usedCount: 1 } },
+            opts
+          );
+          if (!claimed.modifiedCount) {
+            throw new CustomError(`Promo code ${targetCode} is not valid any more.`, 400, 'INVALID_COUPON');
+          }
+          couponClaimed = true;
+        }
+
+        const [createdOrder] = await Order.create([{
+          orderNumber,
           user: userId,
-          companyName: shippingAddress.companyName || user?.companyName,
-          fullName: shippingAddress.fullName,
-          phone: shippingAddress.phone,
-          email: shippingAddress.email,
+          isGuest,
+          guestEmail: shippingAddress.email,
+          items: verifiedItems,
+          shippingAddress,
+          pricing: pricingTotals,
+          coupon: coupon ? coupon._id : undefined,
+          payment: {
+            method: paymentMethod,
+            status: paymentStatus,
+            purchaseOrderNumber: clean(body.purchaseOrderNumber, 60) || undefined
+          },
+          shipping: {
+            shippingMethod,
+            carrier: resolvedFreight?.tier?.service || resolvedFreight?.tier?.courier || undefined,
+            transdirectBookingId: resolvedFreight?.bookingId || undefined,
+            transdirectCourier: resolvedFreight?.tier?.courier || undefined,
+            transdirectService: resolvedFreight?.tier?.service || undefined,
+            transdirectQuotedTotal: resolvedFreight?.tier ? resolvedFreight.shippingFee : undefined,
+            transdirectStatus: resolvedFreight?.bookingId ? 'new' : undefined,
+            status: 'PROCESSING'
+          },
+          orderStatus: initialOrderStatus,
+          customerNotes: clean(body.customerNotes, 500) || shippingAddress.deliveryInstructions
+        }], opts);
+
+        if (paymentMethod === '30 day fleet terms') {
+          await user.constructor.updateOne(
+            { _id: user._id },
+            { $inc: { creditBalance: pricingTotals.grandTotal } },
+            opts
+          );
+        }
+
+        if (reservedList.length > 0) {
+          await InventoryTransaction.insertMany(
+            reservedList.map((r) => ({
+              product: r.product,
+              type: 'SALE',
+              quantity: r.quantity,
+              previousStock: r.newStock + r.quantity,
+              newStock: r.newStock,
+              referenceType: 'Order',
+              referenceId: createdOrder._id,
+              notes: `Order #${createdOrder.orderNumber}`
+            })),
+            opts
+          );
+        }
+
+        await OrderStatusHistory.create([{
+          order: createdOrder._id,
+          status: createdOrder.orderStatus,
+          comment: `Order placed with payment method ${paymentMethod}`
+        }], opts);
+
+        if (userId && paymentMethod !== 'Card') {
+          await Cart.findOneAndUpdate(
+            { user: userId },
+            { items: [], subtotal: 0, totalCoreDeposit: 0, totalWeightKg: 0 },
+            opts
+          );
+        }
+
+        return { order: createdOrder, reservedStock: reservedList };
+      } catch (txErr) {
+        await rollbackStandalone();
+        throw txErr;
+      }
+    });
+
+    if (reservedStock.length > 0) {
+      await cache.invalidate('catalogue');
+    }
+
+    // Automatically save address to user's profile and default addresses (non-critical)
+    if (userId && shippingAddress && shippingAddress.addressLine1 && shippingAddress.addressLine1 !== 'Click and Collect') {
+      try {
+        const existingAddress = await Address.findOne({
+          user: userId,
           addressLine1: shippingAddress.addressLine1,
-          addressLine2: shippingAddress.addressLine2,
-          suburbOrCity: shippingAddress.suburbOrCity,
-          state: shippingAddress.state,
-          postalCode: shippingAddress.postalCode,
-          country: shippingAddress.country || 'Australia',
-          deliveryInstructions: shippingAddress.deliveryInstructions,
-          isDefault: true
+          postalCode: shippingAddress.postalCode
         });
-      } else {
-        existingAddress.isDefault = true;
-        existingAddress.fullName = shippingAddress.fullName || existingAddress.fullName;
-        existingAddress.phone = shippingAddress.phone || existingAddress.phone;
-        existingAddress.email = shippingAddress.email || existingAddress.email;
-        existingAddress.suburbOrCity = shippingAddress.suburbOrCity || existingAddress.suburbOrCity;
-        existingAddress.state = shippingAddress.state || existingAddress.state;
-        await Address.updateMany({ user: userId, _id: { $ne: existingAddress._id } }, { isDefault: false });
-        await existingAddress.save();
+        if (!existingAddress) {
+          await Address.updateMany({ user: userId }, { isDefault: false });
+          await Address.create({
+            user: userId,
+            companyName: shippingAddress.companyName || user?.companyName,
+            fullName: shippingAddress.fullName,
+            phone: shippingAddress.phone,
+            email: shippingAddress.email,
+            addressLine1: shippingAddress.addressLine1,
+            addressLine2: shippingAddress.addressLine2,
+            suburbOrCity: shippingAddress.suburbOrCity,
+            state: shippingAddress.state,
+            postalCode: shippingAddress.postalCode,
+            country: shippingAddress.country || 'Australia',
+            deliveryInstructions: shippingAddress.deliveryInstructions,
+            isDefault: true
+          });
+        } else {
+          existingAddress.isDefault = true;
+          existingAddress.fullName = shippingAddress.fullName || existingAddress.fullName;
+          existingAddress.phone = shippingAddress.phone || existingAddress.phone;
+          existingAddress.email = shippingAddress.email || existingAddress.email;
+          existingAddress.suburbOrCity = shippingAddress.suburbOrCity || existingAddress.suburbOrCity;
+          existingAddress.state = shippingAddress.state || existingAddress.state;
+          await Address.updateMany({ user: userId, _id: { $ne: existingAddress._id } }, { isDefault: false });
+          await existingAddress.save();
+        }
+
+        if (user) {
+          user.shippingAddress = shippingAddress;
+          await user.save().catch(() => {});
+        }
+      } catch { /* noop */ }
+    }
+
+    // 10. Realtime notification to Admin & Async Email Dispatch (QStash when configured, short-timeout fallback otherwise)
+    socketService.broadcast('NEW_ORDER_PLACED', {
+      orderNumber: order.orderNumber,
+      customerName: shippingAddress.fullName,
+      grandTotal: order.pricing.grandTotal,
+      paymentMethod: order.payment.method,
+      itemsCount: order.items.length,
+      createdAt: order.createdAt
+    });
+
+    await enqueueJob(
+      'ORDER_CONFIRMATION_EMAILS',
+      { orderId: String(order._id) },
+      {
+        timeoutMs: 2500,
+        log: request.log,
+        fallback: () =>
+          Promise.allSettled([
+            order.orderStatus === 'Confirmed' || order.payment?.status === 'PAID'
+              ? sendOrderConfirmedEmail(order)
+              : sendOrderPlacedEmail(order),
+            sendAdminNewOrderEmail(order)
+          ])
       }
+    );
 
-      if (user) {
-        user.shippingAddress = shippingAddress;
-        await user.save().catch(() => {});
-      }
-    } catch { /* noop */ }
-  }
+    const normalized = normalizeOrder(order);
+    const responseBody = {
+      success: true,
+      message: 'Order created successfully',
+      order: normalized,
+      data: { order: normalized }
+    };
 
-  // The order exists: only now touch credit. Stock and coupon usage were reserved in step 5b.
-  if (paymentMethod === '30 day fleet terms') {
-    // $inc so two orders placed at once can't overwrite each other's balance
-    await user.constructor.updateOne({ _id: user._id }, { $inc: { creditBalance: pricingTotals.grandTotal } });
-  }
+    if (idemClaimed && rawIdemKey) {
+      await IdempotencyKey.updateOne(
+        { scope: idemScope, key: rawIdemKey },
+        { $set: { status: 'COMPLETED', statusCode: 201, responseBody } }
+      ).catch(() => {});
+    }
 
-  // 7. Record inventory transactions for the stock reserved above
-  for (const r of reservedStock) {
-    await InventoryTransaction.create({
-      product: r.product,
-      type: 'SALE',
-      quantity: r.quantity,
-      previousStock: r.newStock + r.quantity,
-      newStock: r.newStock,
-      referenceType: 'Order',
-      referenceId: order._id,
-      notes: `Order #${order.orderNumber}`
-    }).catch((err) => console.error('[Inventory Log Error]:', err.message));
-  }
-
-  // 8. Log initial status history
-  await OrderStatusHistory.create({
-    order: order._id,
-    status: order.orderStatus,
-    comment: `Order placed with payment method ${paymentMethod}`
-  });
-
-  // 9. Clear user's cart if authenticated (only for non-card methods; for Card, cart is cleared upon verified payment)
-  if (userId && paymentMethod !== 'Card') {
-    await Cart.findOneAndUpdate({ user: userId }, { items: [], subtotal: 0, totalCoreDeposit: 0, totalWeightKg: 0 });
-  }
-
-  // 10. Realtime notification to Admin & Email to customer
-  socketService.broadcast('NEW_ORDER_PLACED', {
-    orderNumber: order.orderNumber,
-    customerName: shippingAddress.fullName,
-    grandTotal: order.pricing.grandTotal,
-    paymentMethod: order.payment.method,
-    itemsCount: order.items.length,
-    createdAt: order.createdAt
-  });
-
-  // 11. Transactional Emails: Dispatch both Customer notification and Admin order alert
-  const emailTasks = [];
-  if (order.orderStatus === 'Confirmed' || order.payment?.status === 'PAID') {
-    emailTasks.push(sendOrderConfirmedEmail(order));
-  } else {
-    emailTasks.push(sendOrderPlacedEmail(order));
-  }
-  emailTasks.push(sendAdminNewOrderEmail(order));
-
-  // Await email dispatch with a safety guard so Vercel serverless functions do not terminate early
-  // while ensuring response time never stalls if SMTP network lags
-  try {
-    await Promise.race([
-      Promise.allSettled(emailTasks),
-      new Promise((resolve) => setTimeout(resolve, 8000))
-    ]);
+    reply.status(201).send(responseBody);
   } catch (err) {
-    console.error('[Order Email Error]:', err);
+    if (idemClaimed && rawIdemKey) {
+      await IdempotencyKey.deleteOne({ scope: idemScope, key: rawIdemKey, status: 'IN_PROGRESS' }).catch(() => {});
+    }
+    throw err;
   }
-
-  const normalized = normalizeOrder(order);
-
-  reply.status(201).send({
-    success: true,
-    message: 'Order created successfully',
-    order: normalized,
-    data: { order: normalized }
-  });
 };
 
 const getMyOrders = async (request, reply) => {
@@ -572,6 +724,9 @@ const trackOrderByRef = async (request, reply) => {
 
   const normalized = normalizeOrder(order);
 
+  const trackRef = normalized.consignmentId || normalized.trackingNumber || normalized.transdirectBookingId;
+  const liveTracking = trackRef ? await transdirectService.trackReference(trackRef).catch(() => null) : null;
+
   // Return a safe tracking view that strips private customer PII (credit cards, phone, email, full address)
   const safeTrackingOrder = {
     id: normalized.id,
@@ -582,6 +737,11 @@ const trackOrderByRef = async (request, reply) => {
     status: normalized.status,
     orderStatus: normalized.orderStatus,
     shipping: normalized.shipping,
+    carrier: normalized.carrier,
+    trackingNumber: normalized.trackingNumber,
+    consignmentId: normalized.consignmentId,
+    trackingUrl: normalized.trackingUrl,
+    liveTracking,
     destination: {
       suburb: normalized.address?.suburb || 'VIC',
       state: normalized.address?.state || 'VIC',
@@ -834,6 +994,251 @@ const getOrderInvoice = async (request, reply) => {
   reply.type('text/html; charset=utf-8').send(html);
 };
 
+const findOrderByRef = async (ref) => {
+  const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(ref || ''));
+  const order = await Order.findOne({
+    $or: [
+      { orderNumber: ref },
+      ...(isObjectId ? [{ _id: ref }] : [])
+    ]
+  });
+  if (!order) throw new CustomError('Order not found', 404, 'ORDER_NOT_FOUND');
+  return order;
+};
+
+const hydrateOrderItemsFreight = async (items = []) => {
+  const skus = items.map((i) => String(i.sku || '').trim().toUpperCase()).filter(Boolean);
+  const productIds = items.map((i) => i.product).filter(Boolean);
+  const orClauses = [];
+  if (productIds.length) orClauses.push({ _id: { $in: productIds } });
+  if (skus.length) orClauses.push({ sku: { $in: skus } });
+
+  const dbProducts = orClauses.length
+    ? await Product.find({ $or: orClauses }).select('sku name dimensions shippingClass').lean()
+    : [];
+  const byId = new Map(dbProducts.map((p) => [String(p._id), p]));
+  const bySku = new Map(dbProducts.map((p) => [String(p.sku || '').toUpperCase(), p]));
+
+  return items.map((item) => {
+    const prod = (item.product && byId.get(String(item.product))) || bySku.get(String(item.sku || '').trim().toUpperCase());
+    return {
+      sku: item.sku,
+      name: item.name,
+      quantity: item.quantity || 1,
+      weightKg: item.weightKg > 1 || !prod?.dimensions?.weightKg ? (item.weightKg || prod?.dimensions?.weightKg || 1.0) : prod.dimensions.weightKg,
+      lengthCm: item.lengthCm > 0 ? item.lengthCm : (prod?.dimensions?.lengthCm || 30),
+      widthCm: item.widthCm > 0 ? item.widthCm : (prod?.dimensions?.widthCm || 20),
+      heightCm: item.heightCm > 0 ? item.heightCm : (prod?.dimensions?.heightCm || 10),
+      shippingClass: item.shippingClass && item.shippingClass !== 'PARCEL' ? item.shippingClass : (prod?.shippingClass || item.shippingClass || 'PARCEL')
+    };
+  });
+};
+
+const adminGetTransdirectQuotes = async (request, reply) => {
+  const order = await findOrderByRef(request.params.id || request.params.orderNumber);
+  if (/click|collect|pickup/i.test(order.shipping?.shippingMethod || '')) {
+    throw new CustomError('Click & Collect orders do not require Transdirect courier dispatch.', 400, 'PICKUP_ORDER');
+  }
+
+  const body = request.body || {};
+  // A new quote creates a new draft booking; replacing the ID of a confirmed booking would orphan
+  // its label and tracking, so staff must pass force=true to re-quote a booked order on purpose.
+  if (order.shipping?.transdirectBookedAt && !body.force) {
+    throw new CustomError(
+      `Order #${order.orderNumber} is already booked with Transdirect (#${order.shipping.transdirectBookingId}). Download its label instead of re-quoting.`,
+      409,
+      'ALREADY_BOOKED'
+    );
+  }
+  const addr = order.shippingAddress || {};
+  const freightItems = await hydrateOrderItemsFreight(order.items || []);
+  const totalWeightKg = Math.round(freightItems.reduce((sum, i) => sum + i.weightKg * i.quantity, 0) * 100) / 100;
+  const hasHeavy = freightItems.some((i) => i.shippingClass === 'PALLET_HEAVY' || i.weightKg * i.quantity > 40 || i.lengthCm >= 250);
+  const tailgateDelivery = body.tailgateDelivery !== undefined
+    ? Boolean(body.tailgateDelivery)
+    : Boolean(hasHeavy && !addr.hasForkliftOnSite);
+
+  const result = await transdirectService.createQuote({
+    receiver: {
+      name: addr.fullName || 'Customer',
+      company_name: addr.companyName || '',
+      email: addr.email || order.guestEmail || '',
+      phone: addr.phone || '0400000000',
+      address: addr.addressLine1 || '',
+      suburb: addr.suburbOrCity || '',
+      state: addr.state || 'VIC',
+      postcode: addr.postalCode || '',
+      // Same rule as checkout (business only with a company name), so staff quote the same
+      // service class the customer was charged for.
+      type: addr.companyName ? (body.receiverType || 'business') : 'residential'
+    },
+    items: freightItems,
+    goodsDescription: `Truck Parts Order ${order.orderNumber}`,
+    tailgatePickup: Boolean(body.tailgatePickup),
+    tailgateDelivery,
+    declaredValue: order.pricing?.subtotal || 0,
+    pickupDate: body.pickupDate
+  });
+
+  if (!order.shipping) order.shipping = {};
+  order.shipping.transdirectBookingId = String(result.bookingId);
+  order.shipping.transdirectStatus = result.statusCode || 'new';
+  order.shipping.transdirectLabelUrl = result.labelUrl || order.shipping.transdirectLabelUrl;
+  await order.save();
+
+  const normalized = normalizeOrder(order);
+  reply.send({
+    success: true,
+    data: {
+      bookingId: result.bookingId,
+      quotes: result.quotes,
+      quoteErrors: result.quoteErrors,
+      items: freightItems,
+      totalWeightKg,
+      tailgateDelivery,
+      order: normalized
+    }
+  });
+};
+
+const adminBookTransdirectOrder = async (request, reply) => {
+  const order = await findOrderByRef(request.params.id || request.params.orderNumber);
+  const body = request.body || {};
+  const bookingId = body.bookingId || order.shipping?.transdirectBookingId;
+  if (!bookingId) {
+    throw new CustomError('Request a Transdirect quote for this order first to create a draft booking ID.', 400, 'MISSING_BOOKING_ID');
+  }
+  if (order.shipping?.transdirectBookedAt && !body.force) {
+    throw new CustomError(
+      `Order #${order.orderNumber} already has a confirmed Transdirect booking (#${order.shipping.transdirectBookingId}).`,
+      409,
+      'ALREADY_BOOKED'
+    );
+  }
+
+  const confirmed = await transdirectService.confirmBooking(bookingId, {
+    courier: body.courier,
+    pickupDate: body.pickupDate,
+    paymentMethod: body.paymentMethod,
+    payment: body.payment
+  });
+
+  const connote =
+    confirmed?.connote ||
+    confirmed?.consignment_id ||
+    confirmed?.tracking_number ||
+    confirmed?.reference ||
+    String(confirmed?.id || bookingId);
+
+  const previousStatus = order.orderStatus;
+  const previousTracking = order.shipping?.trackingNumber;
+
+  if (!order.shipping) order.shipping = {};
+  order.shipping.transdirectBookingId = String(confirmed?.id || bookingId);
+  order.shipping.transdirectCourier = String(body.courier);
+  order.shipping.transdirectService = body.service || confirmed?.service || String(body.courier);
+  if (body.quotedTotal !== undefined) order.shipping.transdirectQuotedTotal = Number(body.quotedTotal) || 0;
+  if (body.pickupDate) order.shipping.transdirectPickupDate = String(body.pickupDate);
+  order.shipping.transdirectStatus = confirmed?.status_code || confirmed?.status || 'confirmed';
+  order.shipping.transdirectLabelUrl = confirmed?.label || order.shipping.transdirectLabelUrl;
+  order.shipping.transdirectBookedAt = new Date();
+
+  order.shipping.carrier = body.service || String(body.courier).replace(/_/g, ' ').toUpperCase();
+  order.shipping.consignmentId = String(connote);
+  order.shipping.trackingNumber = String(connote);
+  order.shipping.trackingUrl = `https://www.transdirect.com.au/track/${encodeURIComponent(connote)}`;
+
+  const shouldMarkDispatched = body.markDispatched !== false && order.orderStatus !== 'Delivered';
+  if (shouldMarkDispatched) {
+    order.orderStatus = 'Dispatched';
+    order.shipping.status = 'DISPATCHED';
+    if (!order.shipping.dispatchedAt) order.shipping.dispatchedAt = new Date();
+  }
+
+  await order.save();
+
+  await OrderStatusHistory.create({
+    order: order._id,
+    status: order.orderStatus,
+    comment: `Booked via Transdirect (${order.shipping.carrier}, Booking #${order.shipping.transdirectBookingId}, Ref #${connote})`,
+    updatedBy: request.user?._id
+  }).catch(() => {});
+
+  socketService.broadcast('ORDER_STATUS_CHANGED', {
+    orderNumber: order.orderNumber,
+    status: order.orderStatus,
+    trackingNumber: order.shipping.trackingNumber
+  });
+
+  if (order.orderStatus !== previousStatus || order.shipping.trackingNumber !== previousTracking) {
+    notifyOrderStatusUpdate(order, order.orderStatus, {
+      trackingNumber: order.shipping.trackingNumber,
+      carrier: order.shipping.carrier,
+      consignmentId: order.shipping.consignmentId,
+      note: body.note
+    }).catch((err) => console.error('[Transdirect Notification Error]:', err));
+  }
+
+  const normalized = normalizeOrder(order);
+  reply.send({
+    success: true,
+    message: `Transdirect courier booked (${order.shipping.carrier})`,
+    order: normalized,
+    data: { order: normalized, booking: confirmed }
+  });
+};
+
+const adminRefreshTransdirectOrder = async (request, reply) => {
+  const order = await findOrderByRef(request.params.id || request.params.orderNumber);
+  const bookingId = request.query?.bookingId || order.shipping?.transdirectBookingId;
+  if (!bookingId) {
+    throw new CustomError('No Transdirect booking ID linked to this order yet.', 400, 'MISSING_BOOKING_ID');
+  }
+
+  const booking = await transdirectService.getBooking(bookingId);
+  const nextStatus = booking?.status_code || booking?.status;
+  const nextConnote =
+    booking?.connote ||
+    booking?.consignment_id ||
+    booking?.tracking_number ||
+    booking?.reference;
+
+  if (!order.shipping) order.shipping = {};
+  if (nextStatus) order.shipping.transdirectStatus = String(nextStatus);
+  if (booking?.label) order.shipping.transdirectLabelUrl = booking.label;
+  if (booking?.pickup_date || booking?.booked_pickup_date) {
+    order.shipping.transdirectPickupDate = String(booking.pickup_date || booking.booked_pickup_date);
+  }
+  if (nextConnote) {
+    order.shipping.consignmentId = String(nextConnote);
+    order.shipping.trackingNumber = String(nextConnote);
+    order.shipping.trackingUrl = `https://www.transdirect.com.au/track/${encodeURIComponent(nextConnote)}`;
+  }
+  await order.save();
+
+  const normalized = normalizeOrder(order);
+  reply.send({
+    success: true,
+    order: normalized,
+    data: { order: normalized, booking }
+  });
+};
+
+const adminGetTransdirectLabel = async (request, reply) => {
+  const order = await findOrderByRef(request.params.id || request.params.orderNumber);
+  const bookingId = request.query?.bookingId || order.shipping?.transdirectBookingId;
+  if (!bookingId) {
+    throw new CustomError('No Transdirect booking ID linked to this order yet.', 400, 'MISSING_BOOKING_ID');
+  }
+  const format = String(request.query?.format || 'a4').toLowerCase() === 'a6' ? 'a6' : 'a4';
+  const file = await transdirectService.fetchLabelPdf(bookingId, { format });
+
+  reply
+    .header('Content-Type', file.contentType || 'application/pdf')
+    .header('Content-Disposition', `attachment; filename="transdirect-label-${order.orderNumber}-${format}.pdf"`)
+    .send(file.buffer);
+};
+
 module.exports = {
   createOrder,
   getMyOrders,
@@ -844,5 +1249,9 @@ module.exports = {
   adminGetOrderDetail,
   adminUpdateOrderStatus: updateOrderStatusByRef,
   updateOrderStatusByRef,
+  adminGetTransdirectQuotes,
+  adminBookTransdirectOrder,
+  adminRefreshTransdirectOrder,
+  adminGetTransdirectLabel,
   normalizeOrder
 };

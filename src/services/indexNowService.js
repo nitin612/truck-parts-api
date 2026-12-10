@@ -1,4 +1,7 @@
 const { SITE_URL } = require('../utils/siteUrl');
+const { createCircuitBreaker } = require('../utils/circuitBreaker');
+
+const indexNowBreaker = createCircuitBreaker('indexnow', { failureThreshold: 3, cooldownMs: 60000 });
 
 /**
  * IndexNow tells Bing and the other IndexNow engines (Google doesn't take part) that storefront URLs changed,
@@ -35,18 +38,21 @@ const productChangePaths = (before, after) => {
 const submitPaths = async (paths, log) => {
   if (!isEnabled() || !paths.length) return;
   const urlList = [...new Set(paths)].map((path) => SITE_URL + path);
-  try {
+  await indexNowBreaker.exec(async () => {
     const res = await fetch(ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({ host: new URL(SITE_URL).host, key: INDEXNOW_KEY, urlList }),
       signal: AbortSignal.timeout(2500)
     });
-    if (res.ok) log?.info({ urls: urlList.length, status: res.status }, 'IndexNow submitted');
-    else log?.warn({ status: res.status, urls: urlList }, 'IndexNow rejected submission');
-  } catch (err) {
-    log?.warn({ err: err.message }, 'IndexNow submission failed');
-  }
+    if (!res.ok) {
+      log?.warn({ status: res.status, urls: urlList }, 'IndexNow rejected submission');
+      throw new Error(`IndexNow status ${res.status}`);
+    }
+    log?.info({ urls: urlList.length, status: res.status }, 'IndexNow submitted');
+  }, (err) => {
+    log?.warn({ err: err?.message || err }, 'IndexNow submission skipped/failed');
+  });
 };
 
 const notifyProductChange = (before, after, log) => submitPaths(productChangePaths(before, after), log);

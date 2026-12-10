@@ -49,6 +49,37 @@ const sendEmail = async ({ to, subject, html, text }) => {
   let from = process.env.SMTP_FROM?.trim() || `"Aurex Truck Parts" <${user || 'info@aurextruckparts.com.au'}>`;
   const replyTo = process.env.STORE_SUPPORT_EMAIL?.trim() || 'info@aurextruckparts.com.au';
 
+  // Fast HTTP API transport when RESEND_API_KEY is configured (~150ms vs slow SMTP TLS handshakes)
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  if (resendKey) {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from,
+          reply_to: replyTo,
+          to: Array.isArray(to) ? to : [to],
+          subject,
+          html,
+          text: text || undefined,
+        }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        console.log(`[Email Sent via Resend] Id: ${data.id || 'ok'} | To: ${to} | Subject: "${subject}"`);
+        return { success: true, messageId: data.id, provider: 'resend' };
+      }
+      console.warn(`[Resend API rejected (${res.status})], falling back to SMTP`);
+    } catch (resendErr) {
+      console.warn(`[Resend HTTP failed: ${resendErr.message}], falling back to SMTP`);
+    }
+  }
+
   if (!transporter) {
     console.log(`[Email Skipped - SMTP Not Configured in .env] To: ${to} | Subject: "${subject}"`);
     return { success: true, simulated: true };

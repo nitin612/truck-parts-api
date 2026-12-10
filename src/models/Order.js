@@ -11,6 +11,10 @@ const orderItemSchema = new mongoose.Schema({
   unitPrice: { type: Number, required: true },
   coreDeposit: { type: Number, default: 0 },
   weightKg: { type: Number, default: 1.0 },
+  lengthCm: { type: Number, default: 0 },
+  widthCm: { type: Number, default: 0 },
+  heightCm: { type: Number, default: 0 },
+  shippingClass: { type: String, default: 'PARCEL' },
   total: { type: Number, required: true }
 });
 
@@ -71,7 +75,7 @@ const orderSchema = new mongoose.Schema({
   },
   
   shipping: {
-    carrier: { type: String, default: 'TOLL_EXPRESS_TNT' }, // e.g., Toll, TNT, Northline, Direct Freight
+    carrier: { type: String, default: 'TOLL_EXPRESS_TNT' }, // e.g., Toll, TNT, Northline, Direct Freight, Aramex
     trackingNumber: String,
     consignmentId: String,
     trackingUrl: String,
@@ -83,6 +87,14 @@ const orderSchema = new mongoose.Schema({
       type: String,
       default: 'PROCESSING'
     },
+    transdirectBookingId: String,
+    transdirectCourier: String,
+    transdirectService: String,
+    transdirectQuotedTotal: Number,
+    transdirectPickupDate: String,
+    transdirectStatus: String,
+    transdirectLabelUrl: String,
+    transdirectBookedAt: Date,
     dispatchedAt: Date,
     estimatedDeliveryDate: Date,
     deliveredAt: Date
