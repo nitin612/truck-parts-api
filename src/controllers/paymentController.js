@@ -372,13 +372,19 @@ const verifySession = async (request, reply) => {
           });
 
           try {
-            await Promise.race([
-              Promise.allSettled([
-                sendOrderConfirmedEmail(order),
-                sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
-              ]),
-              new Promise((resolve) => setTimeout(resolve, 8000))
-            ]);
+            // Wait up to 8s for the emails, and cancel that timer as soon as they are sent.
+            let emailTimer;
+            try {
+              await Promise.race([
+                Promise.allSettled([
+                  sendOrderConfirmedEmail(order),
+                  sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
+                ]),
+                new Promise((resolve) => { emailTimer = setTimeout(resolve, 8000); })
+              ]);
+            } finally {
+              clearTimeout(emailTimer);
+            }
           } catch (err) {
             console.error('[Payment Confirmation Email Error]:', err);
           }

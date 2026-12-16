@@ -41,10 +41,16 @@ const enqueueJob = async (type, payload, { fallback = null, timeoutMs = 2500, lo
 
   if (typeof fallback === 'function') {
     try {
-      await Promise.race([
-        Promise.resolve().then(() => fallback()),
-        new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
+      // Cancel the timer once the job settles: a pending timer keeps the instance busy for nothing.
+      let timer;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => fallback()),
+          new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
       return { queued: false, ranInline: true };
     } catch (err) {
       log?.warn({ jobType: type, err: err.message }, 'Inline job fallback failed');
