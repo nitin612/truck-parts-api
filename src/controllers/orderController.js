@@ -14,6 +14,15 @@ const CustomError = require('../utils/CustomError');
 const cache = require('../utils/cache');
 const socketService = require('../services/socketService');
 const { enqueueJob, runInBackground } = require('../services/jobQueue');
+// Transdirect courier keys ("tnt_road_express") as customer-facing names ("TNT Road Express"), as checkout shows them.
+// The service ("road", "express") is a freight type, not a carrier, so it is never used as the carrier name.
+const courierLabel = (key = '') =>
+  String(key)
+    .split('_')
+    .filter(Boolean)
+    .map((w) => (/^(tnt|dhl|ups|fedex)$/i.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(' ') || undefined;
+
 const { calculateOrderTotals } = require('../utils/pricing');
 const { stripSupplierCodes } = require('../utils/supplierCodes');
 const escapeRegExp = require('../utils/escapeRegExp');
@@ -472,7 +481,7 @@ const createOrder = async (request, reply) => {
           },
           shipping: {
             shippingMethod,
-            carrier: resolvedFreight?.tier?.service || resolvedFreight?.tier?.courier || undefined,
+            carrier: resolvedFreight?.tier?.courier ? courierLabel(resolvedFreight.tier.courier) : undefined,
             transdirectBookingId: resolvedFreight?.bookingId || undefined,
             transdirectCourier: resolvedFreight?.tier?.courier || undefined,
             transdirectService: resolvedFreight?.tier?.service || undefined,
@@ -1143,7 +1152,7 @@ const adminBookTransdirectOrder = async (request, reply) => {
   order.shipping.transdirectLabelUrl = confirmed?.label || order.shipping.transdirectLabelUrl;
   order.shipping.transdirectBookedAt = new Date();
 
-  order.shipping.carrier = body.service || String(body.courier).replace(/_/g, ' ').toUpperCase();
+  order.shipping.carrier = courierLabel(body.courier);
   order.shipping.consignmentId = String(connote);
   order.shipping.trackingNumber = String(connote);
   order.shipping.trackingUrl = `https://www.transdirect.com.au/track/${encodeURIComponent(connote)}`;
