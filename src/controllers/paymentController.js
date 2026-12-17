@@ -10,7 +10,7 @@ const CustomError = require('../utils/CustomError');
 const IdempotencyKey = require('../models/IdempotencyKey');
 const cache = require('../utils/cache');
 const socketService = require('../services/socketService');
-const { enqueueJob } = require('../services/jobQueue');
+const { enqueueJob, runInBackground } = require('../services/jobQueue');
 const { sendOrderConfirmedEmail, sendAdminNewOrderEmail } = require('../services/notificationService');
 const { resolveAppUrl } = require('../utils/origin');
 const { getAccessSecret } = require('../utils/token');
@@ -371,23 +371,15 @@ const verifySession = async (request, reply) => {
             transactionId: order.payment.transactionId
           });
 
-          try {
-            // Wait up to 8s for the emails, and cancel that timer as soon as they are sent.
-            let emailTimer;
-            try {
-              await Promise.race([
-                Promise.allSettled([
-                  sendOrderConfirmedEmail(order),
-                  sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
-                ]),
-                new Promise((resolve) => { emailTimer = setTimeout(resolve, 8000); })
-              ]);
-            } finally {
-              clearTimeout(emailTimer);
-            }
-          } catch (err) {
-            console.error('[Payment Confirmation Email Error]:', err);
-          }
+          // Wait up to 8s for the emails; if they are still sending, keep them running after the
+          // response (runInBackground) instead of letting Vercel cut them off.
+          const emails = runInBackground(Promise.allSettled([
+            sendOrderConfirmedEmail(order),
+            sendAdminNewOrderEmail(order, { event: 'PAYMENT_RECEIVED' })
+          ]), 'Payment Confirmation Email Error');
+          let emailTimer;
+          await Promise.race([emails, new Promise((resolve) => { emailTimer = setTimeout(resolve, 8000); })]);
+          clearTimeout(emailTimer);
         }
 
         // Clear user's cart in backend

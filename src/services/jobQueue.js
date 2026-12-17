@@ -1,3 +1,4 @@
+const { waitUntil } = require('@vercel/functions');
 const { createCircuitBreaker } = require('../utils/circuitBreaker');
 
 const qstashBreaker = createCircuitBreaker('qstash', { failureThreshold: 3, cooldownMs: 60000 });
@@ -40,25 +41,39 @@ const enqueueJob = async (type, payload, { fallback = null, timeoutMs = 2500, lo
   }
 
   if (typeof fallback === 'function') {
-    try {
-      // Cancel the timer once the job settles: a pending timer keeps the instance busy for nothing.
-      let timer;
-      try {
-        await Promise.race([
-          Promise.resolve().then(() => fallback()),
-          new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-      return { queued: false, ranInline: true };
-    } catch (err) {
-      log?.warn({ jobType: type, err: err.message }, 'Inline job fallback failed');
-      return { queued: false, error: err.message };
+    // Start the job, wait up to timeoutMs so fast work finishes before the response, then hand
+    // anything still running to Vercel's waitUntil. Without that, Vercel pauses the function as
+    // soon as the response is sent and a slow email (Gmail SMTP handshake) is silently lost.
+    const work = Promise.resolve()
+      .then(() => fallback())
+      .catch((err) => {
+        log?.warn({ jobType: type, err: err?.message || err }, 'Inline job fallback failed');
+      });
+    let timer;
+    const finishedInTime = await Promise.race([
+      work.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    if (!finishedInTime) {
+      waitUntil(work);
+      log?.info({ jobType: type }, 'Inline job still running, continuing after response');
     }
+    return { queued: false, ranInline: true, finishedInTime };
   }
 
   return { queued: false };
 };
 
-module.exports = { enqueueJob };
+/**
+ * Keep a fire-and-forget promise (an email, say) running after the response is sent. On Vercel the
+ * function is paused once it responds, so un-awaited work is otherwise lost; elsewhere this is a no-op
+ * wrapper and the promise simply runs on.
+ */
+const runInBackground = (promise, label = 'background task') => {
+  const guarded = Promise.resolve(promise).catch((err) => console.error(`[${label}]`, err?.message || err));
+  waitUntil(guarded);
+  return guarded;
+};
+
+module.exports = { enqueueJob, runInBackground };

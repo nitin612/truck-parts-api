@@ -5,6 +5,7 @@ const socketService = require('../services/socketService');
 const { sendQuoteResponseEmail } = require('../services/notificationService');
 const { uploadImage } = require('../services/cloudinaryService');
 const fs = require('fs');
+const { runInBackground } = require('../services/jobQueue');
 
 const generateEnquiryNumber = () => {
   return 'RFQ-' + Date.now().toString().slice(-6) + '-' + Math.floor(Math.random() * 900 + 100);
@@ -454,7 +455,7 @@ const updateEnquiryStatusByRef = async (request, reply) => {
   await enquiry.save();
 
   if (status === 'QUOTE_SENT' || quotedPrice > 0) {
-    sendQuoteResponseEmail(enquiry).catch((err) => console.error('Quote email error:', err));
+    runInBackground(sendQuoteResponseEmail(enquiry), 'Quote email error');
   }
 
   const normalized = normalizeEnquiry(enquiry);

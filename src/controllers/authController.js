@@ -3,6 +3,7 @@ const Admin = require('../models/Admin');
 const { generateTokens, verifyToken } = require('../utils/token');
 const CustomError = require('../utils/CustomError');
 const { sendEmail } = require('../services/notificationService');
+const { runInBackground } = require('../services/jobQueue');
 const crypto = require('crypto');
 
 const formatUser = (user) => {
@@ -395,12 +396,12 @@ const forgotPassword = async (request, reply) => {
   if (process.env.NODE_ENV !== 'production') {
     console.log(`Password reset link for ${cleanEmail}: ${resetUrl}`);
   }
-  sendEmail({
+  runInBackground(sendEmail({
     to: cleanEmail,
     subject: 'Reset your Aurex Truck Parts password',
     text: `Use this link to choose a new password (valid for 1 hour): ${resetUrl}\n\nIf you did not ask for this, you can ignore this email.`,
     html: `<p>Use the link below to choose a new password. It is valid for 1 hour.</p><p><a href="${resetUrl}">Reset my password</a></p><p>If you did not ask for this, you can ignore this email.</p>`
-  }).catch((err) => console.error('Reset email error:', err.message));
+  }), 'Reset email error');
 
   reply.send({
     success: true,

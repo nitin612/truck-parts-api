@@ -13,7 +13,7 @@ const IdempotencyKey = require('../models/IdempotencyKey');
 const CustomError = require('../utils/CustomError');
 const cache = require('../utils/cache');
 const socketService = require('../services/socketService');
-const { enqueueJob } = require('../services/jobQueue');
+const { enqueueJob, runInBackground } = require('../services/jobQueue');
 const { calculateOrderTotals } = require('../utils/pricing');
 const { stripSupplierCodes } = require('../utils/supplierCodes');
 const escapeRegExp = require('../utils/escapeRegExp');
@@ -935,12 +935,12 @@ const updateOrderStatusByRef = async (request, reply) => {
   // Trigger customer lifecycle notification email (Confirmed, Packed, Dispatched, Delivered),
   // but only when something the customer cares about changed — re-saving must not re-email them
   if (statusChanged || (trackingNumber && trackingNumber !== previousTracking)) {
-    notifyOrderStatusUpdate(order, order.orderStatus, {
+    runInBackground(notifyOrderStatusUpdate(order, order.orderStatus, {
       trackingNumber: order.shipping.trackingNumber,
       carrier: order.shipping.carrier,
       consignmentId: order.shipping.consignmentId,
       note
-    }).catch((err) => console.error('[Order Lifecycle Notification Error]:', err));
+    }), 'Order Lifecycle Notification Error');
   }
 
   const normalized = normalizeOrder(order);
@@ -1171,12 +1171,12 @@ const adminBookTransdirectOrder = async (request, reply) => {
   });
 
   if (order.orderStatus !== previousStatus || order.shipping.trackingNumber !== previousTracking) {
-    notifyOrderStatusUpdate(order, order.orderStatus, {
+    runInBackground(notifyOrderStatusUpdate(order, order.orderStatus, {
       trackingNumber: order.shipping.trackingNumber,
       carrier: order.shipping.carrier,
       consignmentId: order.shipping.consignmentId,
       note: body.note
-    }).catch((err) => console.error('[Transdirect Notification Error]:', err));
+    }), 'Transdirect Notification Error');
   }
 
   const normalized = normalizeOrder(order);
