@@ -605,12 +605,13 @@ const THROWAWAY_INBOX = /@(yopmail|mailinator|guerrillamail|10minutemail|tempmai
 
 /**
  * Who gets new-order alerts. ADMIN_ORDER_EMAIL (comma-separated for several people) wins, then
- * ADMIN_EMAIL, then STORE_SUPPORT_EMAIL, then the store Gmail. Throwaway inboxes are dropped.
+ * ADMIN_EMAIL, then STORE_SUPPORT_EMAIL, then the store's two inboxes. Throwaway inboxes are dropped.
  */
+const DEFAULT_ORDER_ALERT_EMAILS = 'aurextruckparts@gmail.com,info@aurextruckparts.com.au';
 const adminOrderRecipients = () => {
   const usable = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && !THROWAWAY_INBOX.test(e);
   const parse = (v) => [...new Set((v || '').split(',').map((e) => e.trim()).filter(usable))];
-  const list = [process.env.ADMIN_ORDER_EMAIL, process.env.ADMIN_EMAIL, process.env.STORE_SUPPORT_EMAIL, 'aurextruckparts@gmail.com']
+  const list = [process.env.ADMIN_ORDER_EMAIL, process.env.ADMIN_EMAIL, process.env.STORE_SUPPORT_EMAIL, DEFAULT_ORDER_ALERT_EMAILS]
     .map(parse)
     .find((l) => l.length > 0);
   return list;

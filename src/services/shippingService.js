@@ -69,7 +69,7 @@ const needsLiveFreightQuote = (lines = []) => {
 
 const liveQuoteRequiredError = () =>
   new CustomError(
-    "We couldn't get a live courier price for these large or heavy items right now. Please choose Click & Collect, try again shortly, or contact us for a freight quote.",
+    "We couldn't get a live courier price for this address. Please check the suburb and postcode, choose Click & Collect, or contact us for a freight quote.",
     400,
     'FREIGHT_QUOTE_REQUIRED'
   );
@@ -208,7 +208,8 @@ const getLiveFreightQuotes = async ({ items = [], receiver = {}, hasForklift = t
 
   totalWeightKg = Math.round(totalWeightKg * 100) / 100;
   // Tells checkout that Standard/Express must not fall back to the flat fee for this cart.
-  const liveQuoteRequired = needsLiveFreightQuote(resolvedLines);
+  // With Transdirect connected every delivery needs a live price (no flat-fee fallback at checkout).
+  const liveQuoteRequired = transdirectService.isConfigured() || needsLiveFreightQuote(resolvedLines);
 
   if (!transdirectService.isConfigured() || !resolvedLines.length) {
     return {
@@ -343,8 +344,10 @@ const resolveOrderCheckoutShipping = async ({
     }
   }
 
-  // 3. Fallback to SiteSettings flat rate (parcels only; large/heavy freight needs a live quote)
-  if (needsLiveFreightQuote(items)) throw liveQuoteRequiredError();
+  // 3. With Transdirect connected, delivery is only sold at a live courier price: a flat fee here meant
+  //    misspelt or wrong addresses were charged $18 and the real freight cost far more. The flat
+  //    SiteSettings rate is left only for servers without Transdirect (local development).
+  if (transdirectService.isConfigured() || needsLiveFreightQuote(items)) throw liveQuoteRequiredError();
   const fallbackStd = Number.isFinite(Number(siteSettings?.standardFee)) ? Number(siteSettings.standardFee) : 18;
   const fallbackExp = Number.isFinite(Number(siteSettings?.expressFee)) ? Number(siteSettings.expressFee) : 39;
   return {

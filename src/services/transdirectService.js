@@ -264,6 +264,56 @@ const createQuote = async ({
   };
 };
 
+// Suburb / postcode lookup (the same locality list Transdirect quotes against).
+// Cached per warm instance: the list barely changes and checkout asks on every keystroke pause.
+const locationCache = new Map();
+const LOCATION_CACHE_MAX = 500;
+const LOCATION_CACHE_MS = 24 * 60 * 60 * 1000;
+
+const searchLocations = async (query, { limit = 10 } = {}) => {
+  const q = String(query || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+  if (q.length < 2) return [];
+  const key = q.toUpperCase();
+  const hit = locationCache.get(key);
+  if (hit && Date.now() - hit.at < LOCATION_CACHE_MS) return hit.list.slice(0, limit);
+
+  const data = await tdRequest(`/locations?q=${encodeURIComponent(q)}`, { timeoutMs: 6000 });
+  const seen = new Set();
+  const list = (Array.isArray(data?.locations) ? data.locations : [])
+    .filter((l) => l && l.locality && /^\d{4}$/.test(String(l.postcode || '')) && l.state)
+    .map((l) => ({
+      suburb: String(l.locality).trim().toUpperCase(),
+      state: String(l.state).trim().toUpperCase(),
+      postcode: String(l.postcode)
+    }))
+    .filter((l) => {
+      const id = `${l.suburb}|${l.state}|${l.postcode}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    // "hobart" should list Hobart TAS before Hobartville; ties keep Transdirect's order.
+    .map((l, i) => {
+      const rank = /^\d+$/.test(key)
+        ? 0
+        : l.suburb === key
+        ? 0
+        : l.suburb.startsWith(`${key} `)
+        ? 1
+        : l.suburb.startsWith(key)
+        ? 2
+        : 3;
+      return { l, i, rank };
+    })
+    .sort((a, b) => a.rank - b.rank || (a.rank > 0 ? a.l.suburb.length - b.l.suburb.length : 0) || a.i - b.i)
+    .map((x) => x.l)
+    .slice(0, 25);
+
+  if (locationCache.size >= LOCATION_CACHE_MAX) locationCache.delete(locationCache.keys().next().value);
+  locationCache.set(key, { at: Date.now(), list });
+  return list.slice(0, limit);
+};
+
 const getBooking = (bookingId) => {
   if (!bookingId) throw new CustomError('Booking ID is required', 400, 'MISSING_BOOKING_ID');
   return tdRequest(`/bookings/${encodeURIComponent(bookingId)}`);
@@ -350,5 +400,6 @@ module.exports = {
   getBooking,
   confirmBooking,
   fetchLabelPdf,
-  trackReference
+  trackReference,
+  searchLocations
 };
