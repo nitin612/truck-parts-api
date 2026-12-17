@@ -600,13 +600,29 @@ const sendOrderDeliveredEmail = async (order) => {
   });
 };
 
+// Public throwaway inboxes: anyone can read them, so order details must never go there.
+const THROWAWAY_INBOX = /@(yopmail|mailinator|guerrillamail|10minutemail|tempmail|trashmail)\./i;
+
+/**
+ * Who gets new-order alerts. ADMIN_ORDER_EMAIL (comma-separated for several people) wins, then
+ * ADMIN_EMAIL, then STORE_SUPPORT_EMAIL, then the store Gmail. Throwaway inboxes are dropped.
+ */
+const adminOrderRecipients = () => {
+  const usable = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && !THROWAWAY_INBOX.test(e);
+  const parse = (v) => [...new Set((v || '').split(',').map((e) => e.trim()).filter(usable))];
+  const list = [process.env.ADMIN_ORDER_EMAIL, process.env.ADMIN_EMAIL, process.env.STORE_SUPPORT_EMAIL, 'aurextruckparts@gmail.com']
+    .map(parse)
+    .find((l) => l.length > 0);
+  return list;
+};
+
 /**
  * 6. ADMIN NEW ORDER NOTIFICATION
  * Sends immediate full-detail order notification to store administrator.
  */
 const sendAdminNewOrderEmail = async (order, extra = {}) => {
-  const adminEmail = process.env.ADMIN_ORDER_EMAIL || process.env.ADMIN_EMAIL || process.env.STORE_SUPPORT_EMAIL || 'aurexparts@yopmail.com';
-  if (!adminEmail) return;
+  const adminEmail = adminOrderRecipients();
+  if (adminEmail.length === 0) return { success: false, error: 'NO_ADMIN_RECIPIENT' };
 
   const isProd = process.env.NODE_ENV === 'production';
   const configuredAppUrl = (process.env.APP_URL || process.env.CLIENT_URL || '').trim();
@@ -912,6 +928,7 @@ module.exports = {
   sendOrderDispatchedEmail,
   sendOrderDeliveredEmail,
   sendAdminNewOrderEmail,
+  adminOrderRecipients,
   notifyOrderStatusUpdate,
   sendQuoteResponseEmail,
   // Backward compatibility alias:
