@@ -95,6 +95,12 @@ const toPublic = (normalized, source) => {
   if (out.pricing && typeof out.pricing === 'object') {
     out.pricing = { ...out.pricing };
     delete out.pricing.tradePrice;
+    if (out.pricing.isPOA) {
+      out.pricing.sellingPrice = null;
+      out.pricing.mrp = null;
+      out.pricing.discountType = 'NONE';
+      out.pricing.discountValue = 0;
+    }
   }
   // The manufacturer behind a part is supplier information too: shoppers see the house brand.
   out.brand = 'Aurex';
