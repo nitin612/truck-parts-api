@@ -312,6 +312,7 @@ const createOrder = async (request, reply) => {
         widthCm: product.dimensions?.widthCm || 0,
         heightCm: product.dimensions?.heightCm || 0,
         shippingClass: product.shippingClass || 'PARCEL',
+        pickupOnly: Boolean(product.pickupOnly),
         total: Math.round(unitPrice * quantity * 100) / 100
       });
     }
@@ -795,12 +796,15 @@ const adminGetOrders = async (request, reply) => {
   }
 
   const skip = (Number(page) - 1) * Number(limit);
-  const total = await Order.countDocuments(filter);
-  const orders = await Order.find(filter)
-    .populate('user', 'firstName lastName email companyName')
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(Number(limit));
+  const [total, orders] = await Promise.all([
+    Order.countDocuments(filter),
+    Order.find(filter)
+      .populate('user', 'firstName lastName email companyName')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(Number(limit))
+      .lean()
+  ]);
 
   const normalized = orders.map(normalizeOrder);
 

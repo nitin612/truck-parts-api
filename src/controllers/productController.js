@@ -53,6 +53,7 @@ const normalizeProduct = (p) => {
     rating: Number(obj.reviewCount) > 0 ? Number(obj.rating) || 0 : 0,
     reviews: Number(obj.reviewCount) > 0 ? Number(obj.reviewCount) : 0,
     badge: obj.badge || (obj.isFeatured ? 'Popular' : ''),
+    pickupOnly: Boolean(obj.pickupOnly),
     desc: obj.description || obj.desc || '',
     specs: (obj.specs && Object.keys(obj.specs).length > 0) ? obj.specs : (obj.technicalSpecifications || {}),
     images: imgs.length ? imgs : (obj.image ? [obj.image] : []),
@@ -110,7 +111,7 @@ const toPublic = (normalized, source) => {
 
 const CARD_FIELDS = 'sku name slug category categorySlug sub brandName fit oem oemPartNumber alternatePartNumbers stockStatus lead badge badges ' +
   'pricing.sellingPrice pricing.mrp pricing.isPOA images inventory.stock rating reviewCount ' +
-  'isFeatured isBestSeller isBuyable status shortDescription seo';
+  'isFeatured isBestSeller isBuyable pickupOnly status shortDescription seo';
 
 const toCard = (p) => {
   const n = toPublic(normalizeProduct(p), p);
@@ -268,7 +269,7 @@ const getProducts = async (request, reply, { staffView = false } = {}) => {
 
     // Listing pages only draw cards, so the public list carries card fields once.
     find = isStaff
-      ? find.populate('categories', 'name slug').populate('brand', 'name slug logo')
+      ? find.populate('categories', 'name slug').populate('brand', 'name slug logo').lean()
       : find.select(CARD_FIELDS).lean();
 
     const [total, products] = await Promise.all([
@@ -541,6 +542,9 @@ const prepareProductPayload = async (body, existing = null) => {
     p.shippingClass = p.shippingClass;
   } else if ('shippingClass' in p) {
     delete p.shippingClass;
+  }
+  if ('pickupOnly' in p) {
+    p.pickupOnly = Boolean(p.pickupOnly);
   }
 
   return p;

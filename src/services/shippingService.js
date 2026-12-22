@@ -150,6 +150,13 @@ const expressUnavailable = () =>
     'EXPRESS_UNAVAILABLE'
   );
 
+const pickupOnlyRequiredError = () =>
+  new CustomError(
+    'One or more items in your cart are Click & Collect pickup only from Campbellfield VIC. Please choose Click & Collect or contact us for a custom freight quote.',
+    400,
+    'PICKUP_ONLY_REQUIRED'
+  );
+
 /**
  * Resolve DB product dimensions for cart items and request live Transdirect v5 courier quotes.
  * Falls back to local commercial freight estimates if Transdirect is unavailable or unconfigured.
@@ -169,7 +176,7 @@ const getLiveFreightQuotes = async ({ items = [], receiver = {}, hasForklift = t
   if (cleanSkus.length) orClauses.push({ sku: { $in: cleanSkus } });
 
   const dbProducts = orClauses.length
-    ? await Product.find({ $or: orClauses }).select('sku name dimensions shippingClass pricing.sellingPrice').lean()
+    ? await Product.find({ $or: orClauses }).select('sku name dimensions shippingClass pickupOnly pricing.sellingPrice').lean()
     : [];
 
   const byId = new Map(dbProducts.map((p) => [String(p._id), p]));
@@ -178,6 +185,7 @@ const getLiveFreightQuotes = async ({ items = [], receiver = {}, hasForklift = t
   let totalWeightKg = 0;
   let declaredValue = 0;
   let hasHeavyPallet = false;
+  let hasPickupOnly = false;
   const resolvedLines = [];
 
   for (const raw of items) {
@@ -189,6 +197,9 @@ const getLiveFreightQuotes = async ({ items = [], receiver = {}, hasForklift = t
     const heightCm = Number(prod?.dimensions?.heightCm ?? raw?.heightCm) || 10;
     const shippingClass = prod?.shippingClass || 'PARCEL';
 
+    if (prod?.pickupOnly) {
+      hasPickupOnly = true;
+    }
     if (shippingClass === 'PALLET_HEAVY' || weightKg * qty > 40 || lengthCm >= 250) {
       hasHeavyPallet = true;
     }
@@ -202,11 +213,22 @@ const getLiveFreightQuotes = async ({ items = [], receiver = {}, hasForklift = t
       lengthCm,
       widthCm,
       heightCm,
-      shippingClass
+      shippingClass,
+      pickupOnly: Boolean(prod?.pickupOnly)
     });
   }
 
   totalWeightKg = Math.round(totalWeightKg * 100) / 100;
+  if (hasPickupOnly) {
+    return {
+      source: 'pickup_only',
+      pickupOnly: true,
+      totalWeightKg,
+      liveQuoteRequired: false,
+      tiers: null,
+      quotes: []
+    };
+  }
   // Tells checkout that Standard/Express must not fall back to the flat fee for this cart.
   // With Transdirect connected every delivery needs a live price (no flat-fee fallback at checkout).
   const liveQuoteRequired = transdirectService.isConfigured() || needsLiveFreightQuote(resolvedLines);
@@ -277,6 +299,28 @@ const resolveOrderCheckoutShipping = async ({
   const normMethod = String(shippingMethod || '').toLowerCase();
   if (normMethod.includes('click') || normMethod.includes('collect') || normMethod.includes('pickup')) {
     return { shippingFee: 0, tier: null };
+  }
+
+  // Server-authoritative guard: any pickupOnly product in the order blocks delivery methods
+  if (items.some((i) => i?.pickupOnly)) {
+    throw pickupOnlyRequiredError();
+  }
+  const hasExplicitFlags = items.length > 0 && items.every((i) => typeof i?.pickupOnly === 'boolean');
+  if (!hasExplicitFlags) {
+    const itemIds = items.map((i) => i?.product).filter(Boolean);
+    const itemSkus = items.map((i) => String(i?.sku || '').trim().toUpperCase()).filter(Boolean);
+    if (itemIds.length || itemSkus.length) {
+      const pickupMatch = await Product.exists({
+        pickupOnly: true,
+        $or: [
+          ...(itemIds.length ? [{ _id: { $in: itemIds } }] : []),
+          ...(itemSkus.length ? [{ sku: { $in: itemSkus } }] : [])
+        ]
+      });
+      if (pickupMatch) {
+        throw pickupOnlyRequiredError();
+      }
+    }
   }
 
   const isExpress = normMethod.includes('express');

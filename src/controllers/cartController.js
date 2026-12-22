@@ -87,7 +87,7 @@ const getCart = async (request, reply) => {
 
   let cart = await Cart.findById(targetCart._id).populate(
     'items.product',
-    'name sku oemPartNumber images pricing coreDeposit dimensions shippingClass inventory status isBuyable shortDescription badges'
+    'name sku oemPartNumber images pricing coreDeposit dimensions shippingClass pickupOnly inventory status isBuyable shortDescription badges'
   );
   if (!cart) {
     cart = targetCart;

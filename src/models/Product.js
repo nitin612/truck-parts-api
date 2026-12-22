@@ -155,6 +155,7 @@ const productSchema = new mongoose.Schema({
   isNewProduct: { type: Boolean, default: false },
   isBestSeller: { type: Boolean, default: false },
   isBuyable: { type: Boolean, default: true },
+  pickupOnly: { type: Boolean, default: false },
   
   seo: {
     metaTitle: String,
