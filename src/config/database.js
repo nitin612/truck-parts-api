@@ -5,14 +5,15 @@ let connectPromise = null;
 
 const connectDB = async () => {
   if (mongoose.connection.readyState === 1) return mongoose.connection;
-  if (connectPromise) return connectPromise;
+  if (mongoose.connection.readyState === 2 && connectPromise) return connectPromise;
 
   let mongoUri = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/truck_parts_db';
   if (mongoUri.endsWith('.mongodb.net/')) {
     mongoUri = mongoUri + 'test?retryWrites=true&w=majority';
   }
+  const isProd = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
   const options = {
-    autoIndex: true,
+    autoIndex: !isProd,
     serverSelectionTimeoutMS: 5000,
     // Keep per-instance pools compact so concurrent serverless bursts do not exhaust Atlas connection caps
     maxPoolSize: 4,
@@ -26,7 +27,7 @@ const connectDB = async () => {
       return conn;
     } catch (error) {
       // A local fallback only makes sense on a developer machine; in the cloud it just adds 5s before failing
-      if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
+      if (isProd) {
         console.error(`❌ Fatal MongoDB Connection Error: ${error.message}`);
         throw error;
       }
@@ -40,15 +41,12 @@ const connectDB = async () => {
         throw fallbackError;
       }
     }
-  })();
-
-  try {
-    return await connectPromise;
-  } catch (err) {
-    // Let the next request retry instead of caching the failure
+  })().finally(() => {
+    // Allow reconnecting if a frozen serverless container later drops its socket.
     connectPromise = null;
-    throw err;
-  }
+  });
+
+  return connectPromise;
 };
 
 module.exports = connectDB;

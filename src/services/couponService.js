@@ -1,17 +1,9 @@
 const Coupon = require('../models/Coupon');
 
 /**
- * Promo codes the business keeps running permanently. They never expire, have no usage cap and
- * cannot be switched off by accident in admin: each time one is used, its record is restored to
- * these terms (and created if the database doesn't have it yet).
+ * Optional permanent promo codes (empty by default so all coupons are managed in Admin).
  */
-const PERMANENT_COUPONS = {
-  AUREX10: {
-    discountType: 'PERCENTAGE',
-    discountValue: 10,
-    description: '10% off all truck and trailer parts'
-  }
-};
+const PERMANENT_COUPONS = {};
 
 const FOREVER = new Date('9999-12-31T23:59:59.000Z');
 const SINCE = new Date('2020-01-01T00:00:00.000Z');

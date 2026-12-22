@@ -9,7 +9,8 @@ const getPromos = async (request, reply) => {
   const coupons = await Coupon.find().sort({ createdAt: -1 });
   const items = coupons.map((c) => ({
     code: c.code,
-    label: c.description || `${c.discountValue}% off`,
+    label: c.description || (c.discountType === 'FIXED' ? `$${c.discountValue} off` : `${c.discountValue}% off`),
+    type: c.discountType,
     pct: c.discountValue,
     active: !!c.isActive
   }));
@@ -80,7 +81,7 @@ const createPromo = async (request, reply) => {
     { code: cleanCode },
     {
       code: cleanCode,
-      description: label || `${n}% off`,
+      description: (typeof label === 'string' && label.trim()) ? label.trim() : `${n}% off`,
       discountType: 'PERCENTAGE',
       discountValue: n,
       startDate: new Date(Date.now() - 864e5),
@@ -119,7 +120,7 @@ const updatePromo = async (request, reply) => {
 
   if (active !== undefined) coupon.isActive = Boolean(active);
   if (pct !== undefined) coupon.discountValue = Number(pct);
-  if (label !== undefined) coupon.description = label;
+  if (label !== undefined) coupon.description = String(label).trim();
 
   await coupon.save();
 

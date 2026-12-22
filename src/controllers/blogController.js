@@ -103,7 +103,7 @@ const getBlogBySlug = async (request, reply) => {
 const mongoose = require('mongoose');
 
 const adminGetBlogs = async (request, reply) => {
-  const blogs = await Blog.find().sort({ publishedAt: -1, createdAt: -1 });
+  const blogs = await Blog.find().sort({ publishedAt: -1, createdAt: -1 }).lean();
   reply.send({ success: true, count: blogs.length, data: { blogs }, blogs });
 };
 

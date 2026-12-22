@@ -21,16 +21,17 @@ const authenticate = async (request, reply) => {
     const secret = getAccessSecret();
     const decoded = jwt.verify(token, secret);
 
-    // Depending on the role, fetch the admin or customer
+    // Depending on the role, fetch the admin or customer (lean to skip hydration on every API call)
+    const userFields = '-password -twoFactorSecret -__v';
     if (['SUPER_ADMIN', 'ADMIN', 'SALES_REP', 'WAREHOUSE_MANAGER'].includes(decoded.role)) {
-      request.user = await Admin.findById(decoded.id);
+      request.user = await Admin.findById(decoded.id).select(userFields).lean();
       if (!request.user) {
-        request.user = await User.findById(decoded.id);
+        request.user = await User.findById(decoded.id).select(userFields).lean();
       }
     } else {
-      request.user = await User.findById(decoded.id);
+      request.user = await User.findById(decoded.id).select(userFields).lean();
       if (!request.user) {
-        request.user = await Admin.findById(decoded.id);
+        request.user = await Admin.findById(decoded.id).select(userFields).lean();
       }
     }
 
@@ -64,13 +65,14 @@ const optionalAuth = async (request, reply) => {
     if (token) {
       const secret = getAccessSecret();
       const decoded = jwt.verify(token, secret);
+      const userFields = '-password -twoFactorSecret -__v';
       if (['SUPER_ADMIN', 'ADMIN', 'SALES_REP', 'WAREHOUSE_MANAGER'].includes(decoded.role)) {
-        request.user = await Admin.findById(decoded.id);
+        request.user = await Admin.findById(decoded.id).select(userFields).lean();
         if (!request.user) {
-          request.user = await User.findById(decoded.id);
+          request.user = await User.findById(decoded.id).select(userFields).lean();
         }
       } else {
-        request.user = await User.findById(decoded.id);
+        request.user = await User.findById(decoded.id).select(userFields).lean();
       }
     }
   } catch (err) {

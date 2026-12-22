@@ -559,20 +559,6 @@ async function ensureSeedData() {
     const PaymentSettings = require('./src/models/PaymentSettings');
     const Admin = require('./src/models/Admin');
 
-    const welcome10 = await Coupon.findOne({ code: 'WELCOME10' });
-    if (!welcome10) {
-      await Coupon.create({
-        code: 'WELCOME10',
-        description: 'First order 10% off',
-        discountType: 'PERCENTAGE',
-        discountValue: 10,
-        startDate: new Date(Date.now() - 864e5),
-        endDate: new Date(Date.now() + 365 * 864e5 * 5),
-        isActive: true
-      });
-      console.log('✅ Seeded promo code WELCOME10 (10% off)');
-    }
-
     const welcome5 = await Coupon.findOne({ code: 'WELCOME5' });
     if (!welcome5) {
       await Coupon.create({

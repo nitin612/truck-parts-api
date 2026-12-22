@@ -396,13 +396,16 @@ const adminGetEnquiries = async (request, reply) => {
   if (type || enquiryType) filter.enquiryType = (type || enquiryType).toUpperCase();
 
   const skip = (Number(page) - 1) * Number(limit);
-  const total = await Enquiry.countDocuments(filter);
-  const enquiries = await Enquiry.find(filter)
-    .populate('user', 'firstName lastName email phone companyName abnOrTaxId isTradeApproved role createdAt')
-    .populate('partDetails.product', 'name sku pricing images')
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(Number(limit));
+  const [total, enquiries] = await Promise.all([
+    Enquiry.countDocuments(filter),
+    Enquiry.find(filter)
+      .populate('user', 'firstName lastName email phone companyName abnOrTaxId isTradeApproved role createdAt')
+      .populate('partDetails.product', 'name sku pricing images')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(Number(limit))
+      .lean()
+  ]);
 
   const items = enquiries.map(normalizeEnquiry);
 
