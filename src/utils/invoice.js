@@ -33,10 +33,14 @@ function generateInvoiceHtml(order) {
   const notes = address.notes || address.deliveryInstructions || order.customerNotes || "";
   
   const items = order.items || order.lines || [];
-  const grandTotal = Number(order.total || order.grandTotal || 0);
-  const subtotal = Number(order.subtotal || grandTotal);
-  const shippingFee = Number(order.shippingFee ?? (grandTotal > subtotal ? grandTotal - subtotal : 0));
-  const gstPortion = grandTotal / 11;
+  // Same figures and layout as the storefront invoice (src/utils/invoice.js there)
+  const pricing = order.pricing || {};
+  const grandTotal = Number(pricing.grandTotal ?? order.total ?? 0);
+  const subtotal = Number(pricing.subtotal ?? order.subtotal ?? grandTotal);
+  const discount = Number(pricing.totalDiscount ?? order.discount ?? 0);
+  const coreDeposit = Number(pricing.totalCoreDeposit ?? 0);
+  const shippingFee = Number(pricing.shippingFee ?? order.shippingFee ?? 0);
+  const gstPortion = Number(pricing.tax) || Math.round(((grandTotal - coreDeposit) / 11) * 100) / 100;
 
   const itemsRows = items.map((l, idx) => {
     const qty = l.qty || l.quantity || 1;
@@ -382,13 +386,21 @@ function generateInvoiceHtml(order) {
 
     <div class="totals-block">
       <div class="totals-row">
-        <span>Subtotal (ex. GST):</span>
-        <span style="font-weight: 600;">$${Math.max(0, grandTotal - gstPortion - shippingFee).toFixed(2)}</span>
+        <span>Subtotal (inc. GST):</span>
+        <span style="font-weight: 600;">$${subtotal.toFixed(2)}</span>
       </div>
+      ${discount > 0 ? `<div class="totals-row">
+        <span>Discount:</span>
+        <span style="font-weight: 600; color: #15803d;">-$${discount.toFixed(2)}</span>
+      </div>` : ''}
       <div class="totals-row">
         <span>Freight & Handling:</span>
         <span style="font-weight: 600;">${shippingFee === 0 ? "FREE" : "$" + shippingFee.toFixed(2)}</span>
       </div>
+      ${coreDeposit > 0 ? `<div class="totals-row">
+        <span>Core Deposit (refundable, no GST):</span>
+        <span style="font-weight: 600;">$${coreDeposit.toFixed(2)}</span>
+      </div>` : ''}
       <div class="totals-row">
         <span>GST Included (10%):</span>
         <span style="font-weight: 600;">$${gstPortion.toFixed(2)}</span>

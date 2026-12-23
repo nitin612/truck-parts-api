@@ -395,7 +395,7 @@ const adminGetEnquiries = async (request, reply) => {
   if (urgency) filter['partDetails.urgency'] = urgency;
   if (type || enquiryType) filter.enquiryType = (type || enquiryType).toUpperCase();
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const skip = (Math.max(1, Number(page) || 1) - 1) * Number(limit);
   const [total, enquiries] = await Promise.all([
     Enquiry.countDocuments(filter),
     Enquiry.find(filter)

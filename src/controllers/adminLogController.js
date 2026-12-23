@@ -15,7 +15,7 @@ const adminGetLogs = async (request, reply) => {
     ];
   }
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const skip = (Math.max(1, Number(page) || 1) - 1) * Number(limit);
   const total = await AuditLog.countDocuments(filter);
   const logs = await AuditLog.find(filter)
     .sort({ createdAt: -1 })

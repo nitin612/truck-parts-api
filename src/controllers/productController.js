@@ -260,7 +260,7 @@ const getProducts = async (request, reply, { staffView = false } = {}) => {
     else if (sort === 'popular') sortOption = { isBestSeller: -1, reviewCount: -1, rating: -1, sku: 1 };
 
     const parsedLimit = Math.min(2000, Number(limit) || 500);
-    const skip = (Number(page) - 1) * parsedLimit;
+    const skip = (Math.max(1, Number(page) || 1) - 1) * parsedLimit;
     let find = Product.find(query)
       .populate('category', 'name slug')
       .sort(sortOption)

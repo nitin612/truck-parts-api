@@ -663,7 +663,7 @@ const getOrderByNumber = async (request, reply) => {
 
   const order = await Order.findOne({
     $or: [
-      { orderNumber },
+      { orderNumber: String(orderNumber || '').trim().toUpperCase() },
       ...(isObjectId ? [{ _id: orderNumber }] : [])
     ]
   });
@@ -672,7 +672,6 @@ const getOrderByNumber = async (request, reply) => {
 
   // Object-Level Authorization (BOLA/IDOR protection)
   const isStaff = request.user && ['SUPER_ADMIN', 'ADMIN', 'SALES_REP', 'WAREHOUSE_MANAGER'].includes(request.user.role);
-  let isFullyAuthorized = Boolean(isStaff);
 
   if (!isStaff) {
     const isOwner = request.user && order.user && order.user.toString() === request.user._id.toString();
@@ -688,29 +687,17 @@ const getOrderByNumber = async (request, reply) => {
     );
     const matchesPhone = guestPhoneParam && orderPhone && orderPhone === guestPhoneParam;
 
-    if (isOwner || matchesEmail || matchesPhone || matchesSession) {
-      isFullyAuthorized = true;
-    } else {
+    if (!isOwner && !matchesEmail && !matchesPhone && !matchesSession) {
       if (order.user) {
         throw new CustomError('Access denied: You must be logged in as the order owner to view order details.', 403, 'FORBIDDEN');
       }
-      // For guest orders where email query param was omitted, allow safe view rather than fatal crash
-      isFullyAuthorized = false;
+      // An order number alone is not proof: the public view is /orders/track/:orderNumber
+      throw new CustomError('Enter the email or phone used at checkout to view this order.', 403, 'FORBIDDEN');
     }
   }
 
   const history = await OrderStatusHistory.find({ order: order._id }).sort({ createdAt: 1 });
   const normalized = normalizeOrder(order);
-
-  // If not fully authorized on guest order, mask contact PII
-  if (!isFullyAuthorized && order.isGuest) {
-    if (normalized.address) {
-      normalized.address.fullName = normalized.address.fullName ? normalized.address.fullName[0] + '***' : 'Guest';
-      normalized.address.phone = normalized.address.phone ? '***' + normalized.address.phone.slice(-4) : '';
-      normalized.address.email = normalized.address.email ? normalized.address.email.replace(/(.).*@/, '$1***@') : '';
-    }
-    normalized.email = normalized.email ? normalized.email.replace(/(.).*@/, '$1***@') : '';
-  }
 
   reply.send({
     success: true,
@@ -725,7 +712,7 @@ const trackOrderByRef = async (request, reply) => {
 
   const order = await Order.findOne({
     $or: [
-      { orderNumber },
+      { orderNumber: String(orderNumber || '').trim().toUpperCase() },
       ...(isObjectId ? [{ _id: orderNumber }] : [])
     ]
   });
@@ -795,7 +782,7 @@ const adminGetOrders = async (request, reply) => {
     ];
   }
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const skip = (Math.max(1, Number(page) || 1) - 1) * Number(limit);
   const [total, orders] = await Promise.all([
     Order.countDocuments(filter),
     Order.find(filter)
@@ -859,7 +846,7 @@ const updateOrderStatusByRef = async (request, reply) => {
 
   const order = await Order.findOne({
     $or: [
-      { orderNumber: ref },
+      { orderNumber: String(ref || '').trim().toUpperCase() },
       ...(isObjectId ? [{ _id: ref }] : [])
     ]
   });
@@ -973,7 +960,7 @@ const getOrderInvoice = async (request, reply) => {
 
   const order = await Order.findOne({
     $or: [
-      { orderNumber: param },
+      { orderNumber: String(param || '').trim().toUpperCase() },
       ...(isObjectId ? [{ _id: param }] : [])
     ]
   });
@@ -1011,7 +998,7 @@ const findOrderByRef = async (ref) => {
   const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(ref || ''));
   const order = await Order.findOne({
     $or: [
-      { orderNumber: ref },
+      { orderNumber: String(ref || '').trim().toUpperCase() },
       ...(isObjectId ? [{ _id: ref }] : [])
     ]
   });

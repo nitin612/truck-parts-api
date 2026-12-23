@@ -52,7 +52,7 @@ const getBlogs = async (request, reply) => {
       ];
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const skip = (Math.max(1, Number(page) || 1) - 1) * Number(limit);
     const [total, blogs] = await Promise.all([
       Blog.countDocuments(filter),
       Blog.find(filter).sort({ publishedAt: -1 }).skip(skip).limit(Number(limit)).lean()
