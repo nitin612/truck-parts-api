@@ -1,6 +1,19 @@
 const ContentPage = require('../models/ContentPage');
 const HomeSection = require('../models/HomeSection');
 const CustomError = require('../utils/CustomError');
+const { pickFields } = require('../utils/pickFields');
+
+const ALLOWED_HOME_SECTION_FIELDS = [
+  'title',
+  'subtitle',
+  'type',
+  'products',
+  'categories',
+  'brands',
+  'customConfig',
+  'sortOrder',
+  'isActive'
+];
 
 // Content Pages (Policies, Warranty, Freight, About)
 const getPageBySlug = async (request, reply) => {
@@ -69,12 +82,14 @@ const adminGetHomeSections = async (request, reply) => {
 };
 
 const adminCreateHomeSection = async (request, reply) => {
-  const section = await HomeSection.create(request.body);
+  const payload = pickFields(request.body, ALLOWED_HOME_SECTION_FIELDS);
+  const section = await HomeSection.create(payload);
   reply.status(201).send({ success: true, message: 'Home section created', data: { section } });
 };
 
 const adminUpdateHomeSection = async (request, reply) => {
-  const section = await HomeSection.findByIdAndUpdate(request.params.id, request.body, { new: true });
+  const payload = pickFields(request.body, ALLOWED_HOME_SECTION_FIELDS);
+  const section = await HomeSection.findByIdAndUpdate(request.params.id, payload, { new: true, runValidators: true });
   if (!section) throw new CustomError('Section not found', 404, 'SECTION_NOT_FOUND');
   reply.send({ success: true, message: 'Home section updated', data: { section } });
 };

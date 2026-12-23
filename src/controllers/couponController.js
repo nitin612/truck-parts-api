@@ -1,6 +1,23 @@
 const Coupon = require('../models/Coupon');
 const CustomError = require('../utils/CustomError');
 const { findUsableCoupon } = require('../services/couponService');
+const { pickFields } = require('../utils/pickFields');
+
+const ALLOWED_COUPON_FIELDS = [
+  'code',
+  'description',
+  'discountType',
+  'discountValue',
+  'minimumOrderValue',
+  'maximumDiscount',
+  'applicableCategories',
+  'applicableBrands',
+  'startDate',
+  'endDate',
+  'usageLimit',
+  'perUserLimit',
+  'isActive'
+];
 
 const validateCoupon = async (request, reply) => {
   const { code, cartSubtotal = 0 } = request.body;
@@ -51,12 +68,14 @@ const adminGetCoupons = async (request, reply) => {
 };
 
 const adminCreateCoupon = async (request, reply) => {
-  const coupon = await Coupon.create(request.body);
+  const payload = pickFields(request.body, ALLOWED_COUPON_FIELDS);
+  const coupon = await Coupon.create(payload);
   reply.status(201).send({ success: true, message: 'Coupon created successfully', data: { coupon } });
 };
 
 const adminUpdateCoupon = async (request, reply) => {
-  const coupon = await Coupon.findByIdAndUpdate(request.params.id, request.body, { new: true });
+  const payload = pickFields(request.body, ALLOWED_COUPON_FIELDS);
+  const coupon = await Coupon.findByIdAndUpdate(request.params.id, payload, { new: true, runValidators: true });
   if (!coupon) throw new CustomError('Coupon not found', 404, 'COUPON_NOT_FOUND');
   reply.send({ success: true, message: 'Coupon updated successfully', data: { coupon } });
 };

@@ -41,7 +41,7 @@ const handleAssistantChat = async (userMessage, history = []) => {
   } else if (query.includes('vin') || query.includes('chassis')) {
     replyText = `For exact VIN / Chassis part verification, you can submit an online RFQ with your 17-digit VIN number or contact our heavy parts desk directly. Our specialists will cross-reference the OEM parts catalog to ensure 100% fitment.`;
   } else if (query.includes('freight') || query.includes('shipping') || query.includes('pallet')) {
-    replyText = `We ship nationwide using specialized heavy road freight (Toll, TNT, Northline). Standard orders over $500 (under 25kg) qualify for free freight. Heavy palletized engines/axles include tail-lift delivery options.`;
+    replyText = `We ship nationwide from Campbellfield VIC via live courier freight quotes calculated at checkout by weight, dimensions and postcode, or free Click & Collect from Campbellfield VIC. Items marked Pickup Only can be collected in Campbellfield VIC or quoted separately by our freight desk.`;
   } else if (query.includes('warranty') || query.includes('guarantee')) {
     replyText = `All our commercial truck parts are covered by a minimum 12-Month / 100,000 km manufacturer warranty against manufacturing defects.`;
   } else {
